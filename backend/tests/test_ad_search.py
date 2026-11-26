@@ -116,7 +116,7 @@ class SearchFixture(unittest.TestCase):
     def run_search(self):
         return self.runner.run(self.search())
 
-    def search_many_run(self, targets):
+    def search_many_run(self, targets, **options):
         test = self
         self.loader = MULTI_LOADER
 
@@ -125,7 +125,7 @@ class SearchFixture(unittest.TestCase):
 
         async def run():
             request = MultiPlacementRequest(url=HOST + "/", targets=[
-                PlacementTarget(publisher_id=publisher, slot_id=slot) for publisher, slot in targets])
+                PlacementTarget(publisher_id=publisher, slot_id=slot) for publisher, slot in targets], **options)
             service = AdSearchService(self.settings, self.manager, self.assistant)
             with patch("app.services.ad_search_service.validate_public_url", AsyncMock()), \
                  patch("app.services.safe_navigation.validate_public_url", AsyncMock()), \
@@ -549,6 +549,118 @@ class MultiPlacementFixtureTests(SearchFixture):
         self.assertIsInstance(image, bytes)
         self.assertEqual(result["status"], "found")
 
+
+    def test_blocked_ad_request_is_per_target(self):
+        self.pages["/"] = multi_document([("24", "167", IMAGE), ("24", "168", IMAGE)])
+        original = self.fixture_route
+
+        async def deny_167(route):
+            url = urlsplit(route.request.url)
+            if url.hostname == "delivery.viewsense.ai" and "slotid=167" in url.query:
+                await route.fulfill(status=403, content_type="application/json", body="{}")
+            else:
+                await original(route)
+
+        self.fixture_route = deny_167
+        results = self.search_many_run(TARGETS)
+        blocked, found = results[0][0], results[1][0]
+        self.assertEqual(blocked["status"], "target_unverified")
+        self.assertIsNone(results[0][1])
+        self.assertFalse(blocked["coverage_complete"])
+        self.assertEqual(found["status"], "found")
+        self.assertIsNotNone(results[1][1])
+        self.assertTrue(found["coverage_complete"])
+
+    def test_screenshot_failure_isolated(self):
+        self.pages["/"] = multi_document([("24", "167", IMAGE), ("24", "168", IMAGE)])
+        from playwright.async_api import Error as PlaywrightError, Page
+        screenshot = Page.screenshot
+        calls = []
+
+        async def failing_once(page, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise PlaywrightError("fixture screenshot failure")
+            return await screenshot(page, **kwargs)
+
+        with patch.object(Page, "screenshot", failing_once):
+            results = self.search_many_run(TARGETS)
+        first, second = results
+        self.assertEqual(first[0]["status"], "target_unverified")
+        self.assertIsNone(first[1])
+        self.assertTrue(any("Screenshot capture failed" in warning for warning in first[0]["warnings"]))
+        self.assertEqual(second[0]["status"], "found")
+        self.assertIsNotNone(second[1])
+
+    def test_browser_failure_keeps_found_targets(self):
+        self.pages["/"] = multi_document([("24", "167", IMAGE), ("24", "168", IMAGE)])
+        from playwright.async_api import Error as PlaywrightError, Page
+        from app.services.viewsense_detector import ViewSenseDetector
+        screenshot = Page.screenshot
+        candidates = ViewSenseDetector.candidates
+        captured = []
+
+        async def capture(page, **kwargs):
+            captured.append(1)
+            return await screenshot(page, **kwargs)
+
+        async def failing_candidates(detector, *args, **kwargs):
+            if captured:
+                raise PlaywrightError("fixture browser failure")
+            return await candidates(detector, *args, **kwargs)
+
+        with patch.object(Page, "screenshot", capture), \
+             patch.object(ViewSenseDetector, "candidates", failing_candidates):
+            results = self.search_many_run(TARGETS)
+        self.assertEqual(results[0][0]["status"], "found")
+        self.assertIsNotNone(results[0][1])
+        self.assertEqual(results[1][0]["status"], "incomplete")
+        self.assertIsNone(results[1][1])
+
+    def test_browser_failure_between_stages_keeps_found_targets(self):
+        # A failure outside page inspection reaches run() itself, not visit().
+        from playwright.async_api import Error as PlaywrightError
+        from app.services.ad_search_service import PlacementSearch
+        self.pages["/"] = multi_document([("24", "167", IMAGE)], links='<article><h2><a href="/story">News headline</a></h2></article>')
+        with patch.object(PlacementSearch, "prepare_candidates", AsyncMock(side_effect=PlaywrightError("fixture browser failure"))):
+            results = self.search_many_run(TARGETS)
+        self.assertEqual(results[0][0]["status"], "found")
+        self.assertIsNotNone(results[0][1])
+        self.assertEqual(results[1][0]["status"], "incomplete")
+        self.assertEqual(results[0][0]["cleanup_reason"], "browser_failed")
+
+    def test_browser_failure_before_any_capture_still_raises(self):
+        from playwright.async_api import Error as PlaywrightError
+        from app.services.ad_search_service import PlacementSearch
+        self.pages["/"] = multi_document([], links='<article><h2><a href="/story">News headline</a></h2></article>')
+        with patch.object(PlacementSearch, "prepare_candidates", AsyncMock(side_effect=PlaywrightError("fixture browser failure"))):
+            with self.assertRaises(ApiError) as raised:
+                self.search_many_run(TARGETS)
+        self.assertEqual(raised.exception.code, "BROWSER_FAILED")
+
+    def test_capture_extends_budget_with_ceiling(self):
+        from app.services.ad_search_service import PlacementSearch
+        request = MultiPlacementRequest(url=HOST + "/", targets=[PlacementTarget(publisher_id="24", slot_id="167")])
+        search = PlacementSearch(self.settings, self.manager, self.assistant, request)
+        t0 = 1000.0
+        search.started = t0
+        search.deadline = t0 + 180
+        search.extend_deadline(60)
+        self.assertEqual(search.deadline, t0 + 225)
+        for _ in range(10):
+            search.extend_deadline(60)
+            self.assertLessEqual(search.deadline, t0 + 330)
+        self.assertEqual(search.deadline, t0 + 330)
+
+    def test_two_recordings_reach_article_stage(self):
+        self.settings.ad_search_timeout_seconds = 40
+        links = '<article><h2><a href="/a1">\u09b8\u0982\u09ac\u09be\u09a6 headline 1</a></h2></article>'
+        self.pages["/"] = multi_document([("24", "167", IMAGE)], links=links)
+        self.pages["/a1"] = multi_document([("24", "168", IMAGE)], metadata=ARTICLE_META)
+        results = self.search_many_run(TARGETS, capture_recording=True)
+        self.assertEqual([r["status"] for r, _ in results], ["found", "found"])
+        self.assertTrue(all(r.get("recording") for r, _ in results))
+        self.assertIn("/a1", self.visits)
 
 class DiscoveryLimitRegressionTests(unittest.TestCase):
     def test_large_menu_does_not_hide_later_articles(self):
