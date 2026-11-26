@@ -466,6 +466,49 @@ class MultiPlacementFixtureTests(SearchFixture):
         self.assertNotEqual(other["status"], "found")
         self.assertIsNone(results[1][1])
 
+    def test_same_frame_two_slots_both_succeed_no_cross_evidence(self):
+        self.pages["/"] = multi_document([("24", "167", IMAGE), ("24", "168", IMAGE)])
+        results = self.search_many_run(TARGETS)
+        self.assertEqual([r["status"] for r, _ in results], ["found", "found"])
+        for result, _ in results:
+            own, other = result["slot_id"], "168" if result["slot_id"] == "167" else "167"
+            urls = [record["url"] for record in result["evidence"]["network"]]
+            self.assertTrue(urls)
+            self.assertTrue(all(f"slotid={own}" in url for url in urls), urls)
+            self.assertFalse(any(f"slotid={other}" in url for url in urls), urls)
+
+    def test_never_ready_target_does_not_skip_lazy_target_above_it(self):
+        # A (167) is far down the page and never gets a creative, so every step scrolls its
+        # candidate into view without capturing. B (168) sits between the page top and A and
+        # only gets its tag and creative once it enters the viewport. A's scroll must not carry
+        # into the downward scan, or B is never reached.
+        self.settings.ad_max_scroll_steps = 4
+        self.settings.ad_scroll_pause_ms = 300
+        self.settings.ad_page_timeout_seconds = 15
+        self.settings.ad_search_timeout_seconds = 40
+        lazy = """<script>
+            new IntersectionObserver((entries, observer) => {
+                if (!entries.some(entry => entry.isIntersecting)) return;
+                observer.disconnect();
+                const box = document.getElementById('lazyB');
+                box.setAttribute('data-pub-id', '24'); box.setAttribute('data-slotid', '168');
+                box.innerHTML = IMAGE_HTML;
+                const tag = document.createElement('script');
+                tag.src = 'https://delivery.viewsense.ai/js/adserve.min.js';
+                tag.setAttribute('data-pub-id', '24'); tag.setAttribute('data-slotid', '168');
+                box.after(tag);
+            }).observe(document.getElementById('lazyB'));
+        </script>""".replace("IMAGE_HTML", json.dumps(IMAGE))
+        page = multi_document([("24", "167", "")])
+        self.pages["/"] = page.replace("<h1>Publisher news</h1>",
+                                       '<h1>Publisher news</h1><div id="lazyB" style="margin-top:1200px;width:728px;height:90px"></div>'
+                                       '<div style="height:4000px"></div>').replace("</body>", '<div style="height:2000px"></div>' + lazy + "</body>")
+        results = self.search_many_run(TARGETS)
+        statuses = {r["slot_id"]: r["status"] for r, _ in results}
+        self.assertEqual(statuses["168"], "found")
+        self.assertNotEqual(statuses["167"], "found")
+        self.assertEqual(self.visits, ["/"])
+
     def test_scan_continues_after_capture(self):
         self.settings.ad_max_scroll_steps = 4
         self.pages["/"] = multi_document([("24", "167", IMAGE), ("24", "168", IMAGE)], spacer_px=1400)
@@ -649,6 +692,43 @@ class MultiPlacementFixtureTests(SearchFixture):
             with self.assertRaises(ApiError) as raised:
                 self.run_search()
         self.assertEqual(raised.exception.code, "SCREENSHOT_FAILED")
+
+    def test_single_target_found_keeps_pre_feature_coverage_flag(self):
+        # Pre-feature (6d8f588), a found single result returned the search-wide coverage flag as it
+        # stood at capture time. Access restoration on the found page recomputes it from earlier
+        # uninspectable attempts, so the earlier failed article makes it False here.
+        links = ('<article><h2><a href="/a1">সংবাদ headline 1</a></h2></article>'
+                 '<article><h2><a href="/a2">সংবাদ headline 2</a></h2></article>')
+        self.pages["/"] = document(placement=False, links=links)
+        self.pages["/a2"] = document(IMAGE, metadata=ARTICLE_META)
+        original = self.fixture_route
+
+        async def abort_a1(route):
+            if urlsplit(route.request.url).path == "/a1":
+                await route.abort()
+            else:
+                await original(route)
+
+        self.fixture_route = abort_a1
+        result, image = self.run_search()
+        self.assertEqual(result["status"], "found")
+        self.assertIsNotNone(image)
+        first = [a for a in result["attempts"] if a["page_type"] == "article"][0]
+        self.assertTrue(first["uninspectable"])
+        self.assertFalse(result["coverage_complete"])
+
+    def test_single_target_found_reports_search_coverage_flag(self):
+        # Found single results report the search-wide flag as it stood, never a recomputation.
+        from app.services.ad_search_service import PlacementSearch
+        request = MultiPlacementRequest(url=HOST + "/", targets=[PlacementTarget(publisher_id="24", slot_id="167")])
+        search = PlacementSearch(self.settings, self.manager, self.assistant, request)
+        target = search.targets[0]
+        target.found = True
+        search.incomplete = True
+        search.result["coverage_complete"] = True
+        self.assertTrue(search.finish_target(target)["coverage_complete"])
+        search.result["coverage_complete"] = False
+        self.assertFalse(search.finish_target(target)["coverage_complete"])
 
     def test_single_target_blocked_article_keeps_summary(self):
         self.pages["/"] = document(placement=False, links='<article><h2><a href="/story">News headline</a></h2></article>')

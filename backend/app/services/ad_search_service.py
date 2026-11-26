@@ -357,6 +357,9 @@ class PlacementSearch:
         result["coverage_complete"] = not incomplete
         if target.found:
             result["status"] = "found"
+            if self.single:
+                # As before: a found single result reports the search-wide flag as it stood.
+                result["coverage_complete"] = self.result["coverage_complete"]
         elif self.result["status"] == "budget_exhausted" or self.remaining() <= 0 or any(a["outcome"] in ("page_budget_exhausted", "budget_exhausted") for a in attempts):
             result["status"] = "budget_exhausted"
             result["coverage_complete"] = False
@@ -783,12 +786,14 @@ class PlacementSearch:
         await asyncio.sleep(self.settings.screenshot_render_delay_ms / 1000)
         at_bottom = False
         scrolls = 0
+        # Scan cursor: where the downward scan stands. Candidates are scrolled into view to check
+        # them; with several targets the page returns here after each, so one target's position
+        # never skips or repeats page sections for the others. Retry steps keep the cursor.
+        scan_y = await page.evaluate("() => scrollY")
         # One step per scroll position (max scrolls + the final position) plus a no-scroll retry
         # allowance of two steps per target, so retries never use steps meant for scrolling.
         # With one target this is today's max + 3.
         for _ in range(self.settings.ad_max_scroll_steps + 1 + 2 * len(page_targets)):
-            # Captures scroll their target into view; restore this so the downward scan neither skips nor repeats.
-            scan_y = await page.evaluate("() => scrollY")
             # Closing a known ad overlay is separate from controller-owned browser cleanup.
             if opened.get("overlay_close_attempts", 0) < 2:
                 overlay = await dismiss_known_ad_overlay(page)
@@ -803,8 +808,10 @@ class PlacementSearch:
                         return
             opened["navigator"].check_current_page()
             for target in self.page_targets():
-                if not await self.inspect_target(opened, stage, target, scan_y):
+                if not await self.inspect_target(opened, stage, target):
                     return
+                if not self.single:
+                    await page.evaluate("y => scrollTo(0, y)", scan_y)
             if not self.pending_targets():
                 attempt["inspection"]["stop_reason"] = "found"
                 return
@@ -831,6 +838,7 @@ class PlacementSearch:
             # Measure after the lazy-load wait. Smooth scrolling or growing content is not bottom.
             settled = await page.evaluate("() => ({y:scrollY, height:innerHeight, document_height:document.documentElement.scrollHeight})")
             at_bottom = settled["y"] + settled["height"] >= settled["document_height"] - 2
+            scan_y = settled["y"]
             attempt["inspection"]["scroll_count"] = scrolls
             self.log("scroll_step", opened, scroll_count=scrolls, before=movement["before"], after=settled["y"],
                      document_height=settled["document_height"], at_bottom=at_bottom)
@@ -854,7 +862,7 @@ class PlacementSearch:
                 self.record_target(attempt, target, "no_matching_tag", NO_MATCH_REASON)
         self.settle_page_outcome(attempt)
 
-    async def inspect_target(self, opened, stage, target, scan_y):
+    async def inspect_target(self, opened, stage, target):
         """One scroll step of today's candidate, verification and capture sequence for one
         pending target. Returns False when inspection of the whole page must stop."""
         page, observer = opened["page"], opened["observer"]
@@ -913,7 +921,6 @@ class PlacementSearch:
                         # This target's failure only; the page and the other targets continue.
                         self.warn("Screenshot capture failed for a verified placement; it was not captured.")
                         self.target_unverified(attempt, target, "The placement was observed but its screenshot could not be captured.")
-                        await page.evaluate("y => scrollTo(0, y)", scan_y)
                         return True
                     self.warn("Screenshot capture failed; recording will still be attempted.")
                 if not await self.ensure_access(opened, recover=False):
@@ -967,7 +974,6 @@ class PlacementSearch:
                                 return False
                             self.extend_deadline(time.monotonic() - capture_started)
                             self.target_unverified(attempt, target, "The placement was observed but no verified recording was saved.")
-                            await page.evaluate("y => scrollTo(0, y)", scan_y)
                             return True
                 # Capture time (screenshot, verification, recording) must not starve a shared search.
                 if not self.single:
@@ -979,7 +985,6 @@ class PlacementSearch:
                 self.record_target(attempt, target, "found", FOUND_REASON)
                 self.settle_page_outcome(attempt)
                 self.log("target_found", opened, target=target.key, remaining_targets=len(self.pending_targets()))
-                await page.evaluate("y => scrollTo(0, y)", scan_y)
                 return True
         finally:
             for candidate in candidates:
