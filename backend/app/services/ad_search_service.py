@@ -711,12 +711,16 @@ class PlacementSearch:
     async def inspect_placement(self, opened, stage):
         page, observer = opened["page"], opened["observer"]
         attempt = opened["attempt"]
-        for target in self.pending_targets():
+        page_targets = self.pending_targets()
+        for target in page_targets:
             target.reset_page()
         await asyncio.sleep(self.settings.screenshot_render_delay_ms / 1000)
         at_bottom = False
         scrolls = 0
-        for _ in range(self.settings.ad_max_scroll_steps + 3):
+        # One step per scroll position (max scrolls + the final position) plus a no-scroll retry
+        # allowance of two steps per target, so retries never use steps meant for scrolling.
+        # With one target this is today's max + 3.
+        for _ in range(self.settings.ad_max_scroll_steps + 1 + 2 * len(page_targets)):
             # Captures scroll their target into view; restore this so the downward scan neither skips nor repeats.
             scan_y = await page.evaluate("() => scrollY")
             # Closing a known ad overlay is separate from controller-owned browser cleanup.
@@ -736,6 +740,7 @@ class PlacementSearch:
                 if not await self.inspect_target(opened, stage, target, scan_y):
                     return
             if not self.pending_targets():
+                attempt["inspection"]["stop_reason"] = "found"
                 return
             if stage == "home":
                 self.links.extend(await page.evaluate(DISCOVER_LINKS))
@@ -759,6 +764,9 @@ class PlacementSearch:
             attempt["inspection"]["scroll_count"] = scrolls
             self.log("scroll_step", opened, scroll_count=scrolls, before=movement["before"], after=settled["y"],
                      document_height=settled["document_height"], at_bottom=at_bottom)
+        else:
+            # Only reachable when retries outlast their allowance; never report a full scan.
+            attempt["inspection"]["stop_reason"] = "step_limit"
         for target in self.pending_targets():
             problem = observer.target_problem(target.publisher_id, target.slot_id)
             if problem:

@@ -481,6 +481,65 @@ class MultiPlacementFixtureTests(SearchFixture):
         self.assertNotEqual(other["summary"], found["summary"])
         self.assertNotIn("captured", other["summary"])
 
+    def test_staggered_retries_keep_full_scroll_coverage(self):
+        # Three targets each change once during capture, in successive steps, so each costs one
+        # no-scroll retry step. A fourth target is injected only once the scan reaches the last
+        # scroll step; retries must not consume the steps that get it there.
+        self.settings.ad_max_scroll_steps = 2
+        self.settings.ad_scroll_pause_ms = 300
+        self.settings.ad_page_timeout_seconds = 15
+        self.settings.ad_search_timeout_seconds = 40
+        lazy = """<script>
+            addEventListener('scroll', function inject() {
+                if (scrollY < 1200) return;
+                removeEventListener('scroll', inject);
+                const box = document.createElement('div');
+                box.setAttribute('data-pub-id', '24'); box.setAttribute('data-slotid', '170');
+                box.style.cssText = 'width:728px;height:90px';
+                box.innerHTML = IMAGE_HTML;
+                const tag = document.createElement('script');
+                tag.src = 'https://delivery.viewsense.ai/js/adserve.min.js';
+                tag.setAttribute('data-pub-id', '24'); tag.setAttribute('data-slotid', '170');
+                document.getElementById('lazy').append(box, tag);
+            });
+        </script>""".replace("IMAGE_HTML", json.dumps(IMAGE))
+        page = multi_document([("24", "167", IMAGE), ("24", "168", ""), ("24", "169", "")])
+        self.pages["/"] = page.replace("</body>", '<div id="lazy" style="margin-top:1800px"></div>'
+                                       '<div style="height:3000px"></div>' + lazy + "</body>")
+        from playwright.async_api import Page
+        screenshot = Page.screenshot
+        calls = []
+        # Call 1 is 167's first capture, call 2 is 168's, call 4 is 169's. Each changes its own
+        # creative (signature change -> retry) and reveals the next target's creative.
+        steps = {1: ("167", "168"), 2: ("168", "169"), 4: ("169", None)}
+        alternate = IMAGE.replace("purple", "teal")
+
+        async def changing(page, **kwargs):
+            image = await screenshot(page, **kwargs)
+            calls.append(1)
+            change = steps.get(len(calls))
+            if change:
+                changed, reveal = change
+                await page.evaluate("""([changed, reveal, alternate, original]) => {
+                    document.querySelector('[data-slotid="' + changed + '"]').innerHTML = alternate;
+                    if (reveal) document.querySelector('[data-slotid="' + reveal + '"]').innerHTML = original;
+                }""", [changed, reveal, alternate, IMAGE])
+            return image
+
+        with patch.object(Page, "screenshot", changing):
+            results = self.search_many_run([("24", "169"), ("24", "168"), ("24", "167"), ("24", "170")])
+        statuses = {r["slot_id"]: r["status"] for r, _ in results}
+        self.assertEqual(statuses, {"167": "found", "168": "found", "169": "found", "170": "found"})
+        home = results[0][0]["attempts"][0]
+        self.assertEqual(home["inspection"]["scroll_count"], 2)
+        self.assertEqual(self.visits, ["/"])
+
+    def test_stop_reason_set_when_steps_run_out(self):
+        self.pages["/"] = multi_document([("24", "167", ""), ("24", "168", "")])
+        results = self.search_many_run(TARGETS)
+        inspection = results[0][0]["attempts"][0]["inspection"]
+        self.assertIn(inspection["stop_reason"], ("scroll_limit", "bottom_reached"))
+
     def test_single_target_api_unchanged(self):
         self.pages["/"] = document(IMAGE)
         value = self.run_search()
