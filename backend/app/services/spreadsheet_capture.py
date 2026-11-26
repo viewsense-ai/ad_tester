@@ -12,7 +12,7 @@ from fastapi.responses import Response, StreamingResponse
 from typing import Literal
 
 from app.errors import ApiError
-from app.schemas import AdScreenshotRequest, CaptureOptions
+from app.schemas import AdScreenshotRequest, CaptureOptions, MultiPlacementRequest, PlacementTarget
 from app.services.url_safety import validate_public_url
 from app.services.workbook_reader import MAX_UPLOAD
 
@@ -143,28 +143,53 @@ class SpreadsheetCaptures:
             if item["state"] != "pending" or any(row["state"] == "running" for row in job["items"]):
                 raise ApiError(409, "BATCH_ITEM_BUSY", "Search pending placements one at a time.")
             job["deadline"] = time.monotonic() + 7200
-            item.update(state="running", method=body.method, message="Searching homepage, articles, then categories...")
+            if body.method == "playwright" and self.capture_many:
+                # One shared search per website: every pending row for this URL runs together.
+                group = [row for row in job["items"] if row is item or (row["state"] == "pending" and row["url"] == item["url"])]
+            else:
+                group = [item]
+            for row in group:
+                row.update(state="running", method=body.method, message="Searching homepage, articles, then categories...")
             try:
-                placement = AdScreenshotRequest(url=item["url"], publisher_id=item["publisher_id"], slot_id=item["slot_id"],
-                                               capture_screenshot=body.capture_screenshot, capture_recording=body.capture_recording)
                 if body.method == "extension":
+                    placement = AdScreenshotRequest(url=item["url"], publisher_id=item["publisher_id"], slot_id=item["slot_id"],
+                                                   capture_screenshot=body.capture_screenshot, capture_recording=body.capture_recording)
                     await validate_public_url(placement.url)
                     await asyncio.to_thread(self.storage.ensure_bucket)
                     ticket = self.extension.issue(placement)
                     item["extension_job"] = ticket["id"]
                     return {"batch": self.view(job), "extension_ticket": ticket}
-                result, name = await self.capture(placement, request)
-                self.finish(item, result, name)
+                if len(group) == 1 and not self.capture_many:
+                    placement = AdScreenshotRequest(url=item["url"], publisher_id=item["publisher_id"], slot_id=item["slot_id"],
+                                                   capture_screenshot=body.capture_screenshot, capture_recording=body.capture_recording)
+                    result, name = await self.capture(placement, request)
+                    self.finish(item, result, name)
+                else:
+                    pairs = list(dict.fromkeys((row["publisher_id"], row["slot_id"]) for row in group))
+                    outcomes = await self.capture_many(MultiPlacementRequest(
+                        url=item["url"], targets=[PlacementTarget(publisher_id=p, slot_id=s) for p, s in pairs],
+                        capture_screenshot=body.capture_screenshot, capture_recording=body.capture_recording), request)
+                    by_pair = dict(zip(pairs, outcomes))
+                    for row in group:
+                        outcome = by_pair[(row["publisher_id"], row["slot_id"])]
+                        if outcome["error"] is not None:
+                            row.update(state="failed", message=outcome["error"].message)
+                        else:
+                            self.finish(row, outcome["result"], outcome["objects"])
             except ApiError as error:
                 if error.code == "CAPACITY_BUSY":
-                    item.update(state="pending", message=error.message)
+                    for row in group:
+                        row.update(state="pending", message=error.message)
                     raise
-                item.update(state="failed", message=error.message)
+                for row in group:
+                    row.update(state="failed", message=error.message)
             except asyncio.CancelledError:
-                item.update(state="failed", message="The search was interrupted. Other saved screenshots remain available.")
+                for row in group:
+                    row.update(state="failed", message="The search was interrupted. Other saved screenshots remain available.")
                 raise
             except Exception:
-                item.update(state="failed", message="This placement search failed. Other saved screenshots remain available.")
+                for row in group:
+                    row.update(state="failed", message="This placement search failed. Other saved screenshots remain available.")
             return {"batch": self.view(job), "extension_ticket": None}
 
         @app.get("/api/spreadsheet-searches/{identifier}/items/{index}/image")

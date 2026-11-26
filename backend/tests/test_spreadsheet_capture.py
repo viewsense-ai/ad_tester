@@ -12,6 +12,7 @@ import httpx
 from app.config import Settings
 from app.errors import ApiError
 from app.main import create_app
+from app.schemas import AdScreenshotRequest
 from app.services.workbook_extractor import WorkbookExtractor, WorkbookMapping, validate_mapping
 from app.services.workbook_reader import read_workbook
 from app.services.gemini_assistant import gemini_failure_category
@@ -148,7 +149,9 @@ class SpreadsheetApiTests(unittest.IsolatedAsyncioTestCase):
         self.placements = [{"url": "https://93.184.216.34/", "publisher_id": "24", "slot_id": str(slot),
                             "size": "300x250", "source": f"Ads!C{index}"} for index, slot in enumerate((168, 167, 169, 101))]
         self.search = AsyncMock(side_effect=self.capture)
-        self.app = create_app(self.settings, AsyncMock(), self.storage, SimpleNamespace(search=self.search),
+        self.search_many = AsyncMock(side_effect=self.capture_group)
+        self.app = create_app(self.settings, AsyncMock(), self.storage,
+                              SimpleNamespace(search=self.search, search_many=self.search_many),
                               SimpleNamespace(extract=AsyncMock(return_value=self.placements)))
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://test")
         response = await self.client.post("/api/spreadsheet-searches?filename=ekhon.tv.xlsx", content=b"fixture")
@@ -166,14 +169,20 @@ class SpreadsheetApiTests(unittest.IsolatedAsyncioTestCase):
                 "attempts": [], "warnings": [], "evidence": {"identity_match": True} if found else None,
                 "screenshot": None}, png() if found else None
 
+    async def capture_group(self, request):
+        return [await self.search(AdScreenshotRequest(
+            url=request.url, publisher_id=target.publisher_id, slot_id=target.slot_id,
+            capture_screenshot=request.capture_screenshot, capture_recording=request.capture_recording))
+            for target in request.targets]
+
     async def run_item(self, index, method="playwright"):
         return await self.client.post(self.path + f"/items/{index}/run", headers=self.headers, json={"method": method})
 
     async def test_partial_success_zip_single_download_and_no_repeat(self):
-        for index in range(4):
-            response = await self.run_item(index)
-            self.assertEqual(response.status_code, 200)
+        response = await self.run_item(0)
+        self.assertEqual(response.status_code, 200)
         items = response.json()["batch"]["items"]
+        self.assertEqual([item["state"] for item in items], ["completed"] * 4)
         self.assertEqual([item["result"]["status"] for item in items], ["found", "found", "not_found", "found"])
         self.assertNotIn("object_name", str(items))
         archive = await self.client.get(self.path + "/zip", headers=self.headers)
@@ -187,7 +196,53 @@ class SpreadsheetApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(single.content, png())
         self.assertEqual((await self.client.get(self.path + "/items/2/image", headers=self.headers)).status_code, 404)
         self.assertEqual((await self.run_item(0)).status_code, 409)
-        self.assertEqual(self.search.await_count, 4)
+        self.assertEqual(self.search_many.await_count, 1)
+
+    async def reload(self, placements):
+        self.placements[:] = placements
+        response = await self.client.post("/api/spreadsheet-searches?filename=ekhon.tv.xlsx", content=b"fixture")
+        self.ticket = response.json()
+        self.path = "/api/spreadsheet-searches/" + self.ticket["id"]
+        self.headers = {"Authorization": "Bearer " + self.ticket["token"]}
+
+    async def states(self):
+        batch = (await self.client.get(self.path, headers=self.headers)).json()
+        return [item["state"] for item in batch["items"]]
+
+    async def test_two_websites_two_searches(self):
+        other = {**self.placements[3], "url": "https://93.184.216.35/"}
+        await self.reload(self.placements[:3] + [other])
+        await self.run_item(0)
+        self.assertEqual(await self.states(), ["completed"] * 3 + ["pending"])
+        self.assertEqual((await self.run_item(3)).status_code, 200)
+        self.assertEqual(await self.states(), ["completed"] * 4)
+        self.assertEqual(self.search_many.await_count, 2)
+
+    async def test_duplicate_rows_share_result(self):
+        await self.reload([self.placements[0], dict(self.placements[0], source="Ads!C9")])
+        await self.run_item(0)
+        request = self.search_many.await_args.args[0]
+        self.assertEqual(len(request.targets), 1)
+        items = (await self.client.get(self.path, headers=self.headers)).json()["items"]
+        self.assertEqual([item["state"] for item in items], ["completed", "completed"])
+        self.assertEqual(items[0]["result"]["status"], items[1]["result"]["status"])
+        for index in (0, 1):
+            self.assertEqual((await self.client.get(self.path + f"/items/{index}/image", headers=self.headers)).content, png())
+
+    async def test_group_includes_earlier_pending_rows(self):
+        await self.run_item(2)
+        self.assertEqual(await self.states(), ["completed"] * 4)
+
+    async def test_capacity_busy_returns_group_to_pending(self):
+        self.search_many.side_effect = ApiError(429, "CAPACITY_BUSY", "A capture or search is already running.")
+        self.assertEqual((await self.run_item(0)).status_code, 429)
+        self.assertEqual(await self.states(), ["pending"] * 4)
+
+    async def test_extension_method_still_one_row(self):
+        response = await self.run_item(0, "extension")
+        self.assertIsNotNone(response.json()["extension_ticket"])
+        self.assertEqual(await self.states(), ["running", "pending", "pending", "pending"])
+        self.search_many.assert_not_awaited()
 
     async def test_authorization_empty_zip_oversize_and_unknown_method(self):
         self.assertEqual((await self.client.get(self.path)).status_code, 404)
@@ -196,6 +251,7 @@ class SpreadsheetApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post("/api/spreadsheet-searches", content=b"x" * 5_000_001)).status_code, 413)
 
     async def test_capture_failure_does_not_discard_other_placements(self):
+        await self.reload([self.placements[0], {**self.placements[1], "url": "https://93.184.216.35/"}])
         self.search.side_effect = ApiError(503, "UPLOAD_FAILED", "MinIO upload failed.")
         response = await self.run_item(0)
         self.assertEqual(response.json()["batch"]["items"][0]["state"], "failed")
@@ -228,7 +284,9 @@ class SpreadsheetApiTests(unittest.IsolatedAsyncioTestCase):
 
         self.search.side_effect = limited
         response = await self.run_item(0)
-        self.assertEqual([item["state"] for item in response.json()["batch"]["items"]], ["completed", "skipped", "skipped", "skipped"])
+        # The whole website was searched in one pass, so no row is left pending to skip.
+        self.assertEqual([item["state"] for item in response.json()["batch"]["items"]], ["completed"] * 4)
+        self.assertTrue(all(item["result"]["access"]["state"] == "rate_limited" for item in response.json()["batch"]["items"]))
 
     async def test_extension_uses_existing_evidence_validation_and_server_owned_object(self):
         response = await self.run_item(0, "extension")
@@ -286,8 +344,9 @@ class SpreadsheetApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('.mp4"', recording.headers["content-disposition"])
         archive = await self.client.get(self.path + "/zip", headers=self.headers)
         with ZipFile(BytesIO(archive.content)) as zipped:
-            self.assertEqual(len(zipped.namelist()), 1)
-            self.assertTrue(zipped.namelist()[0].endswith(".mp4"))
+            self.assertTrue(zipped.namelist())
+            self.assertTrue(all(name.endswith(".mp4") for name in zipped.namelist()))
+            self.assertTrue(any("slot-168" in name for name in zipped.namelist()))
 
     async def test_failed_recording_upload_preserves_screenshot(self):
         async def both(request):

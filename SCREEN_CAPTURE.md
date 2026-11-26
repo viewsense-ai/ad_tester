@@ -497,6 +497,8 @@ Gemini receives the parsed cells, tags and websites (as data, with a system inst
 
 #### Batch run
 
+Playwright rows for the same website run as one shared search: the first run of a pending row also completes every other pending row with the same URL (one `capture_placements` call per website).
+
 ![XLSX batch run](docs/screen-capture/06-batch-run.svg)
 
 <details>
