@@ -638,6 +638,57 @@ class MultiPlacementFixtureTests(SearchFixture):
                 self.search_many_run(TARGETS)
         self.assertEqual(raised.exception.code, "BROWSER_FAILED")
 
+    def test_single_target_screenshot_failure_still_raises(self):
+        self.pages["/"] = document(IMAGE)
+        from playwright.async_api import Error as PlaywrightError, Page
+
+        async def failing(page, **kwargs):
+            raise PlaywrightError("fixture screenshot failure")
+
+        with patch.object(Page, "screenshot", failing):
+            with self.assertRaises(ApiError) as raised:
+                self.run_search()
+        self.assertEqual(raised.exception.code, "SCREENSHOT_FAILED")
+
+    def test_single_target_blocked_article_keeps_summary(self):
+        self.pages["/"] = document(placement=False, links='<article><h2><a href="/story">News headline</a></h2></article>')
+        self.pages["/story"] = document(IMAGE, metadata=ARTICLE_META)
+        original = self.fixture_route
+
+        async def deny_ad(route):
+            url = urlsplit(route.request.url)
+            if url.hostname == "delivery.viewsense.ai" and not url.path.endswith(".js"):
+                await route.fulfill(status=403, content_type="application/json", body="{}")
+            else:
+                await original(route)
+
+        self.fixture_route = deny_ad
+        result, image = self.run_search()
+        self.assertIsNone(image)
+        self.assertEqual(result["status"], "incomplete")
+        article = [a for a in result["attempts"] if a["page_type"] == "article"][0]
+        self.assertTrue(article["uninspectable"])
+        self.assertIn("Article access blocked.", result["summary"])
+
+    def test_all_targets_blocked_ends_page_early(self):
+        self.settings.ad_max_scroll_steps = 4
+        self.pages["/"] = multi_document([("24", "167", IMAGE), ("24", "168", IMAGE)])
+        original = self.fixture_route
+
+        async def deny_ads(route):
+            url = urlsplit(route.request.url)
+            if url.hostname == "delivery.viewsense.ai" and not url.path.endswith(".js"):
+                await route.fulfill(status=403, content_type="application/json", body="{}")
+            else:
+                await original(route)
+
+        self.fixture_route = deny_ads
+        results = self.search_many_run(TARGETS)
+        self.assertEqual([r["status"] for r, _ in results], ["target_unverified", "target_unverified"])
+        inspection = results[0][0]["attempts"][0]["inspection"]
+        self.assertEqual(inspection["scroll_count"], 0)
+        self.assertEqual(inspection["stop_reason"], "targets_settled")
+
     def test_capture_extends_budget_with_ceiling(self):
         from app.services.ad_search_service import PlacementSearch
         request = MultiPlacementRequest(url=HOST + "/", targets=[PlacementTarget(publisher_id="24", slot_id="167")])

@@ -94,6 +94,9 @@ class PlacementSearch:
         self.assistant = assistant
         self.request = request
         self.targets = [SearchTarget(t.publisher_id, t.slot_id, request.url.strip()) for t in request.targets]
+        # /api/ad-screenshots behaviour is unchanged: per-target failure isolation and capture
+        # time extensions apply only when several targets share one search.
+        self.single = len(self.targets) == 1
         self.homepage = homepage_url(request.url.strip())
         self.started = time.monotonic()
         self.deadline = self.started + min(settings.ad_search_timeout_seconds, SEARCH_CEILING_SECONDS)
@@ -271,8 +274,9 @@ class PlacementSearch:
 
     def keep_found_targets(self):
         """After a browser failure, verified captures survive: the search returns with the
-        pending targets incomplete. Returns False when nothing was found (caller raises)."""
-        if not any(target.found for target in self.targets):
+        pending targets incomplete. Returns False when the caller must raise as before
+        (single-target search, or nothing was found)."""
+        if self.single or not any(target.found for target in self.targets):
             return False
         self.incomplete = True
         self.result["coverage_complete"] = False
@@ -341,15 +345,12 @@ class PlacementSearch:
         attempts = self.result["attempts"]
         incomplete = self.incomplete or target.incomplete
         result["coverage_complete"] = not incomplete
-        # A target's own blocked ad request is a per-target outcome (target_unverified) when other
-        # targets share the search. With a single target it is the whole search, as before.
-        status_incomplete = self.incomplete or (target.incomplete and len(self.targets) == 1)
         if target.found:
             result["status"] = "found"
         elif self.result["status"] == "budget_exhausted" or self.remaining() <= 0 or any(a["outcome"] in ("page_budget_exhausted", "budget_exhausted") for a in attempts):
             result["status"] = "budget_exhausted"
             result["coverage_complete"] = False
-        elif status_incomplete:
+        elif self.incomplete:
             state = (self.result.get("access") or {}).get("state")
             result["status"] = "blocked" if state in ("challenge", "access_denied", "rate_limited", "authentication_required") else "incomplete"
         elif any(a.get("targets", {}).get(target.key, {}).get("outcome") in ("target_unverified", "obstructed", "target_changed") for a in attempts):
@@ -797,6 +798,10 @@ class PlacementSearch:
             if not self.pending_targets():
                 attempt["inspection"]["stop_reason"] = "found"
                 return
+            if not self.page_targets():
+                # Every remaining target is settled on this page; scrolling further checks nothing.
+                attempt["inspection"]["stop_reason"] = "targets_settled"
+                break
             if stage == "home":
                 self.links.extend(await page.evaluate(DISCOVER_LINKS))
             if any(target.retry and target.screenshots_tried < 2 for target in self.page_targets()):
@@ -846,6 +851,13 @@ class PlacementSearch:
         attempt = opened["attempt"]
         detector = target.detector
         target.retry = False
+        if not self.single:
+            # A denied ad request is never verified through rendering alone (no candidates), so
+            # settle it now instead of scrolling the page for a target that cannot be captured.
+            problem = observer.target_problem(target.publisher_id, target.slot_id)
+            if problem:
+                self.target_blocked(attempt, target, problem)
+                return True
         candidates = await detector.candidates(page, observer)
         inspection = attempt["inspection"]
         attempt["identity_seen"] = attempt.get("identity_seen", False) or detector.identity_seen
@@ -867,7 +879,8 @@ class PlacementSearch:
                 problem = observer.target_problem(target.publisher_id, target.slot_id)
                 if problem:
                     self.target_blocked(attempt, target, problem)
-                    return True
+                    # A single-target search ends the page here, as before.
+                    return not self.single
                 generation = opened["access_generation"]
                 if not await self.ensure_access(opened):
                     return False
@@ -884,6 +897,8 @@ class PlacementSearch:
                     image = await page.screenshot(type="png", full_page=False, timeout=5000) if self.request.capture_screenshot else None
                 except PlaywrightError:
                     image = None
+                    if not self.request.capture_recording and self.single:
+                        raise ApiError(502, "SCREENSHOT_FAILED", "Could not capture the verified placement.") from None
                     if not self.request.capture_recording:
                         # This target's failure only; the page and the other targets continue.
                         self.warn("Screenshot capture failed for a verified placement; it was not captured.")
@@ -936,12 +951,17 @@ class PlacementSearch:
                         message = error.message if isinstance(error, ApiError) else "Recording timed out." if isinstance(error, TimeoutError) else "The browser could not complete recording."
                         self.warn(f"{message} ({code})" + (" The verified screenshot is preserved." if image else " No verified recording was saved."))
                         if not image:
+                            if self.single:
+                                self.record_target(attempt, target, "target_unverified", "The placement was observed but no verified recording was saved.")
+                                self.settle_page_outcome(attempt)
+                                return False
                             self.extend_deadline(time.monotonic() - capture_started)
                             self.target_unverified(attempt, target, "The placement was observed but no verified recording was saved.")
                             await page.evaluate("y => scrollTo(0, y)", scan_y)
                             return True
-                # Capture time (screenshot, verification, recording) must not starve the search.
-                self.extend_deadline(time.monotonic() - capture_started)
+                # Capture time (screenshot, verification, recording) must not starve a shared search.
+                if not self.single:
+                    self.extend_deadline(time.monotonic() - capture_started)
                 found_kind = "home" if stage == "home" else attempt["classification"]
                 target.result.update(status="found", found_page_type=found_kind, final_url=page.url, evidence=evidence)
                 target.image = image
@@ -957,11 +977,17 @@ class PlacementSearch:
         return True
 
     def target_blocked(self, attempt, target, problem):
-        """A blocked ad request for this target's own pair affects only this target: its page
-        outcome is target_unverified, its coverage is incomplete, and the page and every other
-        target continue. Publisher document access stays the only search-wide block."""
+        """A blocked ad request for this target's own pair. With several targets it affects only
+        this target: its page outcome is target_unverified, its coverage is incomplete, and the
+        page and every other target continue. A single-target search keeps today's handling:
+        the page is uninspectable and the search incomplete."""
         attempt["target_access"] = problem
-        target.incomplete = True
+        if self.single:
+            attempt["uninspectable"] = True
+            self.incomplete = True
+            self.result["coverage_complete"] = False
+        else:
+            target.incomplete = True
         self.target_unverified(attempt, target, TARGET_BLOCKED_REASON)
         attempt["targets"][target.key]["target_access"] = problem
 
