@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import time
 from contextlib import suppress
 from uuid import uuid4
@@ -6,6 +7,7 @@ from uuid import uuid4
 from playwright.async_api import Error as PlaywrightError
 
 from app.errors import ApiError
+from app.schemas import MultiPlacementRequest
 from app.services.gemini_assistant import GeminiAssistant, gemini_failure_category
 from app.services.cleanup import bounded_close
 from app.services.browser_diagnostics import log_page_diagnostics
@@ -29,17 +31,61 @@ class AdSearchService:
         self.assistant = assistant or GeminiAssistant(settings)
 
     async def search(self, request):
+        return (await self.search_many(MultiPlacementRequest.from_single(request)))[0]
+
+    async def search_many(self, request):
         search = PlacementSearch(self.settings, self.browser_service, self.assistant, request)
         return await search.run()
 
 
+FOUND_REASON = "Exact placement, successful ViewSense request, and visible loaded creative verified."
+NO_MATCH_REASON = "No exact target placement was observed within this page's inspection limits."
+TARGET_BLOCKED_REASON = "The target ad resource is blocked; publisher document access remains separate."
+# Page-level outcome when no target was found: the first of these any target reported.
+PAGE_OUTCOME_ORDER = ("target_unverified", "target_changed", "obstructed")
+# Result keys that describe the shared website search, copied into every target result.
+SHARED_RESULT_KEYS = ("attempts", "warnings", "access", "recovery", "stage_summary", "search_id",
+                      "homepage_url", "cleanup_reason", "browser_mode", "gemini_ranking")
+
+
+class SearchTarget:
+    """One requested publisher/slot pair. Verification evidence never crosses targets."""
+    def __init__(self, publisher_id, slot_id, requested_url):
+        self.publisher_id = publisher_id
+        self.slot_id = slot_id
+        self.key = f"{publisher_id}/{slot_id}"
+        self.found = False
+        self.incomplete = False
+        self.image = None
+        self.result = {
+            "browser_mode": "playwright",
+            "status": "not_found", "requested_url": requested_url, "homepage_url": None,
+            "publisher_id": publisher_id, "slot_id": slot_id,
+            "found_page_type": None, "final_url": None, "captured_at": None,
+            "screenshot": None, "evidence": None, "attempts": [], "warnings": [],
+            "search_id": None, "access": None, "recovery": None, "coverage_complete": True,
+        }
+        self.reset_page()
+
+    def reset_page(self):
+        """Per-page verification state; a new page never inherits another page's observations."""
+        self.detector = ViewSenseDetector(self.publisher_id, self.slot_id)
+        self.screenshots_tried = 0
+        self.changed = False
+        self.retry = False
+
+
 class PlacementSearch:
-    """One bounded search. Mutable observations never cross request or page boundaries."""
+    """One bounded search of one website for one or more placement targets.
+    Mutable observations never cross request, page or target boundaries."""
     def __init__(self, settings, browser_service, assistant, request):
+        if not isinstance(request, MultiPlacementRequest):
+            request = MultiPlacementRequest.from_single(request)
         self.settings = settings
         self.browser_service = browser_service
         self.assistant = assistant
         self.request = request
+        self.targets = [SearchTarget(t.publisher_id, t.slot_id, request.url.strip()) for t in request.targets]
         self.homepage = homepage_url(request.url.strip())
         self.deadline = time.monotonic() + settings.ad_search_timeout_seconds
         self.context = None
@@ -47,7 +93,6 @@ class PlacementSearch:
         self.open_pages = []
         self.visited = set()
         self.links = []
-        self.image = None
         self.recovery = RecoveryController(settings, assistant)
         self.pending_articles = []
         self.pending_categories = []
@@ -67,15 +112,17 @@ class PlacementSearch:
         self.unexpected_close = None
         self.browser = None
         self.headless = settings.browser_headless
+        # Search-wide facts. "status" here only marks the whole-search deadline; each target has its own.
         self.result = {
-            "browser_mode": "playwright",
-            "status": "not_found", "requested_url": request.url.strip(), "homepage_url": self.homepage,
-            "publisher_id": request.publisher_id, "slot_id": request.slot_id,
-            "found_page_type": None, "final_url": None, "captured_at": None,
-            "screenshot": None, "evidence": None, "attempts": [], "warnings": [],
+            "browser_mode": "playwright", "status": "not_found",
+            "requested_url": request.url.strip(), "homepage_url": self.homepage,
+            "attempts": [], "warnings": [], "search_id": self.search_id, "access": None,
+            "recovery": self.recovery.summary, "coverage_complete": True,
         }
 
-        self.result.update(search_id=self.search_id, access=None, recovery=self.recovery.summary, coverage_complete=True)
+    def pending_targets(self):
+        return [target for target in self.targets if not target.found]
+
     def log(self, event, opened=None, **details):
         attempt = opened["attempt"] if opened else None
         self.trace.emit(event, browser_id=self.browser_id, context_id=self.context_id,
@@ -142,35 +189,7 @@ class PlacementSearch:
                 self.context_id = str(uuid4())
                 self.context.on("close", lambda context: self.log("context_closed", expected=self.cleanup_started, cleanup_reason=self.cleanup_reason))
                 self.log("context_created")
-                home = await self.visit(self.homepage, "home")
-                if self.result["status"] == "found":
-                    return self.result, self.image
-                if not home or not home.get("access_ok"):
-                    self.warn("Homepage discovery was unavailable; article and category coverage was not completed.")
-                    return self.finish(), None
-                await self.prepare_candidates()
-                while self.pending_articles and not self.recovery.stop_host:
-                    url = self.pending_articles.pop(0)
-                    opened = await self.visit(url, "article")
-                    if self.result["status"] == "found":
-                        return self.result, self.image
-                    if opened and opened.get("deferred"):
-                        self.deferred.append(opened)
-                while self.category_budget > 0 and not self.recovery.stop_host and (self.deferred or self.pending_categories):
-                    if self.deferred:
-                        self.category_budget -= 1
-                        await self.resume_category(self.deferred.pop(0))
-                    else:
-                        url = self.pending_categories.pop(0)
-                        if normalize_url(url) in self.visited:
-                            continue
-                        self.category_budget -= 1
-                        await self.visit(url, "category")
-                    if self.result["status"] == "found":
-                        return self.result, self.image
-                if self.recovery.stop_host:
-                    self.log("host_navigation_stopped", denial_count=self.recovery.denials)
-                return self.finish(), None
+                await self.search_stages()
         except TimeoutError:
             self.cleanup_reason = "budget_exhausted"
             self.incomplete = True
@@ -179,7 +198,6 @@ class PlacementSearch:
             for attempt in self.result["attempts"]:
                 if attempt["outcome"] == "inspecting":
                     attempt.update(outcome="budget_exhausted", reason="Overall search deadline reached.")
-            return self.result, None
         except asyncio.CancelledError as error:
             self.cleanup_reason = self.cancellation_reason(error)
             raise
@@ -191,13 +209,17 @@ class PlacementSearch:
             raise
         finally:
             self.cleanup_started = True
+            for target in self.targets:
+                self.finish_target(target)
+            exhausted = any(t.result["status"] == "budget_exhausted" for t in self.targets)
             self.cleanup_reason = self.cleanup_reason or self.unexpected_close or (
-                "budget_exhausted" if self.result["status"] == "budget_exhausted" else
-                "search_completed")
+                "budget_exhausted" if exhausted else "search_completed")
             self.finalize_stages()
             self.finalize_summary()
             self.result["cleanup_reason"] = self.cleanup_reason
-            self.log("cleanup_start", cleanup_reason=self.cleanup_reason, status=self.result["status"])
+            self.log("cleanup_start", cleanup_reason=self.cleanup_reason,
+                     status="found" if not self.pending_targets() else "budget_exhausted" if exhausted else "not_found",
+                     target_statuses={t.key: t.result["status"] for t in self.targets})
             for opened in self.open_pages:
                 opened["observer"].stop()
             if self.context:
@@ -209,6 +231,48 @@ class PlacementSearch:
             self.log("cleanup_end", cleanup_reason=self.cleanup_reason)
             if self.proxy.blocked:
                 self.warn("Some resource connections failed or were blocked by destination safety checks.")
+        return self.results()
+
+    async def search_stages(self):
+        """Home, then articles, then categories; stop as soon as no target is pending."""
+        home = await self.visit(self.homepage, "home")
+        if not self.pending_targets():
+            return
+        if not home or not home.get("access_ok"):
+            self.warn("Homepage discovery was unavailable; article and category coverage was not completed.")
+            return
+        await self.prepare_candidates()
+        while self.pending_articles and not self.recovery.stop_host:
+            url = self.pending_articles.pop(0)
+            opened = await self.visit(url, "article")
+            if not self.pending_targets():
+                break
+            if opened and opened.get("deferred"):
+                self.deferred.append(opened)
+        while self.pending_targets() and self.category_budget > 0 and not self.recovery.stop_host and (self.deferred or self.pending_categories):
+            if self.deferred:
+                self.category_budget -= 1
+                await self.resume_category(self.deferred.pop(0))
+            else:
+                url = self.pending_categories.pop(0)
+                if normalize_url(url) in self.visited:
+                    continue
+                self.category_budget -= 1
+                await self.visit(url, "category")
+            if not self.pending_targets():
+                break
+        if self.recovery.stop_host:
+            self.log("host_navigation_stopped", denial_count=self.recovery.denials)
+
+    def results(self):
+        """One (result, image) per target in request order; shared facts copied into each."""
+        output = []
+        for target in self.targets:
+            for key in SHARED_RESULT_KEYS:
+                if key in self.result:
+                    target.result[key] = copy.deepcopy(self.result[key])
+            output.append((target.result, target.image if target.found else None))
+        return output
 
     async def prepare_candidates(self):
         candidates = rank_candidates(self.links, self.homepage)
@@ -222,20 +286,26 @@ class PlacementSearch:
         if not candidates:
             self.warn("No eligible article or category links were discovered on the homepage.")
 
-    def finish(self):
+    def finish_target(self, target):
+        """Final status for one target: found, else today's precedence over search-wide facts
+        and this target's own per-page outcomes."""
+        result = target.result
         attempts = self.result["attempts"]
-        self.result["coverage_complete"] = not self.incomplete
-        if self.result["status"] == "budget_exhausted" or self.remaining() <= 0 or any(a["outcome"] in ("page_budget_exhausted", "budget_exhausted") for a in attempts):
-            self.result["status"] = "budget_exhausted"
-            self.result["coverage_complete"] = False
-        elif self.incomplete:
+        incomplete = self.incomplete or target.incomplete
+        result["coverage_complete"] = not incomplete
+        if target.found:
+            result["status"] = "found"
+        elif self.result["status"] == "budget_exhausted" or self.remaining() <= 0 or any(a["outcome"] in ("page_budget_exhausted", "budget_exhausted") for a in attempts):
+            result["status"] = "budget_exhausted"
+            result["coverage_complete"] = False
+        elif incomplete:
             state = (self.result.get("access") or {}).get("state")
-            self.result["status"] = "blocked" if state in ("challenge", "access_denied", "rate_limited", "authentication_required") else "incomplete"
-        elif any(a["outcome"] in ("target_unverified", "obstructed", "target_changed") for a in attempts):
-            self.result["status"] = "target_unverified"
-        elif any(a["outcome"] == "page_budget_exhausted" for a in attempts):
-            self.result["status"] = "budget_exhausted"
-        return self.result
+            result["status"] = "blocked" if state in ("challenge", "access_denied", "rate_limited", "authentication_required") else "incomplete"
+        elif any(a.get("targets", {}).get(target.key, {}).get("outcome") in ("target_unverified", "obstructed", "target_changed") for a in attempts):
+            result["status"] = "target_unverified"
+        else:
+            result["status"] = "not_found"
+        return result
 
     def finalize_stages(self):
         stages = {}
@@ -245,9 +315,9 @@ class PlacementSearch:
             record = {"attempt_count": len(attempts), "candidates_discovered": count,
                       "status": "attempted" if attempts else "skipped", "reason": None, "reason_code": None}
             if not attempts:
-                if self.result["status"] == "found":
+                if not self.pending_targets():
                     code, reason = "target_already_found", "A verified target was found before this stage."
-                elif self.result["status"] == "budget_exhausted":
+                elif any(t.result["status"] == "budget_exhausted" for t in self.pending_targets()):
                     if self.remaining() <= 0:
                         code, reason = "overall_time_budget", "Overall time budget exhausted."
                     else:
@@ -285,13 +355,20 @@ class PlacementSearch:
                 self.warn(f"{attempt['page_type'].capitalize()} page access was not restored: {access['reason']}")
         if not discovered:
             self.warn("Homepage discovery was unavailable; article and category coverage was not completed.")
-        if self.result["status"] == "found":
+        for target in self.targets:
+            target.result["summary"] = self.target_summary(target, attempts, homes, discovered)
+
+    def target_summary(self, target, attempts, homes, discovered):
+        """Today's wording, applied to one target's own status and homepage outcome."""
+        status = target.result["status"]
+        if status == "found":
             summary = "Verified placement captured."
-        elif self.result["status"] == "budget_exhausted":
+        elif status == "budget_exhausted":
             summary = "The inspection or search time budget was exhausted. Search coverage incomplete."
         elif discovered:
             home = homes[-1]
-            summary = "Homepage inspected; target not observed." if home["outcome"] == "no_matching_tag" else "Homepage access restored and links discovered."
+            home_outcome = home.get("targets", {}).get(target.key, {}).get("outcome", home["outcome"])
+            summary = "Homepage inspected; target not observed." if home_outcome == "no_matching_tag" else "Homepage access restored and links discovered."
             blocked_articles = any(a["page_type"] == "article" and a.get("uninspectable") and a["outcome"] != "destination_mismatch" for a in attempts)
             blocked_categories = any(a["page_type"] == "category" and a.get("uninspectable") and a["outcome"] != "destination_mismatch" for a in attempts)
             if blocked_articles:
@@ -300,11 +377,11 @@ class PlacementSearch:
                 summary += " Category access blocked."
             if any(a["outcome"] == "destination_mismatch" for a in attempts):
                 summary += " A requested destination redirected to the homepage and was not inspected."
-            if not self.result["coverage_complete"]:
+            if not target.result["coverage_complete"]:
                 summary += " Search coverage incomplete."
         else:
             summary = "Homepage access was not restored. Search coverage incomplete."
-        self.result["summary"] = summary
+        return summary
 
     def rotate_scope(self, opened):
         old = opened["observer"]
@@ -431,7 +508,7 @@ class PlacementSearch:
         attempt = {"url": redact_url(url), "final_url": None, "page_type": stage,
                    "classification": "home" if stage == "home" else "unknown",
                    "outcome": "inspecting", "reason": "", "duration_ms": 0,
-                   "visit_id": str(uuid4()), "attempt_id": str(uuid4())}
+                   "visit_id": str(uuid4()), "attempt_id": str(uuid4()), "targets": {}}
         self.result["attempts"].append(attempt)
         return attempt
 
@@ -634,13 +711,14 @@ class PlacementSearch:
     async def inspect_placement(self, opened, stage):
         page, observer = opened["page"], opened["observer"]
         attempt = opened["attempt"]
-        detector = ViewSenseDetector(self.request.publisher_id, self.request.slot_id)
+        for target in self.pending_targets():
+            target.reset_page()
         await asyncio.sleep(self.settings.screenshot_render_delay_ms / 1000)
-        screenshots_tried = 0
-        changed = False
         at_bottom = False
         scrolls = 0
         for _ in range(self.settings.ad_max_scroll_steps + 3):
+            # Captures scroll their target into view; restore this so the downward scan neither skips nor repeats.
+            scan_y = await page.evaluate("() => scrollY")
             # Closing a known ad overlay is separate from controller-owned browser cleanup.
             if opened.get("overlay_close_attempts", 0) < 2:
                 overlay = await dismiss_known_ad_overlay(page)
@@ -653,109 +731,15 @@ class PlacementSearch:
                     attempt["inspection"]["ad_overlays_dismissed"] = opened["overlay_dismissals"]
                     if not await self.ensure_access(opened, recover=False):
                         return
-            retry_here = False
             opened["navigator"].check_current_page()
-            candidates = await detector.candidates(page, observer)
-            attempt["identity_seen"] = detector.identity_seen
-            attempt["inspection"]["exact_tag_seen"] = detector.matching_tag_seen
-            attempt["inspection"]["render_association_identified"] = attempt["inspection"]["render_association_identified"] or bool(candidates)
-            try:
-                for candidate in candidates:
-                    await candidate.element.scroll_into_view_if_needed(timeout=2000)
-                    await candidate.element.evaluate("e => e.scrollIntoView({block:'center', inline:'center', behavior:'instant'})")
-                    await asyncio.sleep(min(0.2, self.settings.ad_scroll_pause_ms / 1000))
-                    state = await candidate.state()
-                    attempt["inspection"]["target_visible"] = attempt["inspection"]["target_visible"] or bool(state.get("visible"))
-                    attempt["inspection"]["loaded_media_seen"] = attempt["inspection"]["loaded_media_seen"] or bool(state.get("media"))
-                    detector.obstructed = detector.obstructed or state.get("obstructed", False)
-                    if not state.get("identity") or not state.get("visible") or not state.get("media"):
-                        continue
-                    if screenshots_tried >= 2:
-                        continue
-                    problem = observer.target_problem(self.request.publisher_id, self.request.slot_id)
-                    if problem:
-                        attempt["target_access"] = problem
-                        attempt["uninspectable"] = True
-                        attempt.update(outcome="target_unverified", reason="The target ad resource is blocked; publisher document access remains separate.")
-                        self.incomplete = True
-                        self.result["coverage_complete"] = False
-                        return
-                    generation = opened["access_generation"]
-                    if not await self.ensure_access(opened):
-                        return
-                    if generation != opened["access_generation"]:
-                        changed = True
-                        retry_here = True
-                        break
-                    screenshots_tried += 1
-                    before = await candidate.state()
-                    if not all(before.get(key) for key in ("identity", "visible", "media")):
-                        continue
-                    try:
-                        image = await page.screenshot(type="png", full_page=False, timeout=5000) if self.request.capture_screenshot else None
-                    except PlaywrightError:
-                        if not self.request.capture_recording:
-                            raise ApiError(502, "SCREENSHOT_FAILED", "Could not capture the verified placement.") from None
-                        image = None
-                        self.warn("Screenshot capture failed; recording will still be attempted.")
-                    if not await self.ensure_access(opened, recover=False):
-                        return
-                    after = await candidate.state()
-                    opened["navigator"].check_current_page()
-                    if not all(after.get(key) for key in ("identity", "visible", "media")) or before.get("signature") != after.get("signature"):
-                        changed = True
-                        retry_here = True
-                        continue
-                    evidence = await candidate.evidence(after, observer)
-                    if not evidence["bounding_box"] or not evidence["network"]:
-                        changed = True
-                        retry_here = True
-                        continue
-                    if self.request.capture_recording:
-                        recording_diagnostics = {"stage": "time_budget"}
-                        attempt["recording"] = recording_diagnostics
-                        try:
-                            capture_budget = min(40, self.remaining() - 2)
-                            if capture_budget < 10:
-                                raise ApiError(408, "RECORDING_BUDGET", "Not enough search time remains for a complete recording.")
-                            # Add bounded capture time only after exact placement verification.
-                            opened["inspection_timer"].reschedule(min(self.deadline, time.monotonic() + capture_budget + 1))
-                            async with asyncio.timeout(capture_budget):
-                                video, metadata = await record_placement(page, candidate, recording_diagnostics)
-                            recording_diagnostics["stage"] = "final_verification"
-                            opened["navigator"].check_current_page()
-                            if not await self.ensure_access(opened, recover=False):
-                                return
-                            recorded_state = await candidate.state()
-                            if not all(recorded_state.get(key) for key in ("identity", "visible", "media")) or recorded_state.get("signature") != after.get("signature"):
-                                raise ApiError(422, "RECORDING_TARGET_CHANGED", "The target changed while recording.")
-                            self.result["_video_bytes"] = video
-                            self.result["recording"] = metadata
-                            recording_diagnostics.update(stage="completed", status="completed")
-                            if metadata.get("scroll_distance_pixels") == 0:
-                                self.warn("Page boundaries or the ad position prevented safe scrolling; the recording kept the verified ad still.")
-                        except (ApiError, PlaywrightError, OSError, TimeoutError) as error:
-                            code = error.code if isinstance(error, ApiError) else "RECORDING_TIMEOUT" if isinstance(error, TimeoutError) else "RECORDING_BROWSER_ERROR"
-                            recording_diagnostics.update(status="failed", code=code, error_type=type(error).__name__)
-                            if isinstance(error, OSError):
-                                recording_diagnostics["errno"] = error.errno
-                            self.log("recording_failed", opened, code=code, stage=recording_diagnostics["stage"])
-                            message = error.message if isinstance(error, ApiError) else "Recording timed out." if isinstance(error, TimeoutError) else "The browser could not complete recording."
-                            self.warn(f"{message} ({code})" + (" The verified screenshot is preserved." if image else " No verified recording was saved."))
-                            if not image:
-                                attempt.update(outcome="target_unverified", reason="The placement was observed but no verified recording was saved.")
-                                return
-                    attempt.update(outcome="found", reason="Exact placement, successful ViewSense request, and visible loaded creative verified.")
-                    found_kind = "home" if stage == "home" else attempt["classification"]
-                    self.result.update(status="found", found_page_type=found_kind, final_url=page.url, evidence=evidence)
-                    self.image = image
+            for target in self.pending_targets():
+                if not await self.inspect_target(opened, stage, target, scan_y):
                     return
-            finally:
-                for candidate in candidates:
-                    await candidate.element.dispose()
+            if not self.pending_targets():
+                return
             if stage == "home":
                 self.links.extend(await page.evaluate(DISCOVER_LINKS))
-            if retry_here and screenshots_tried < 2:
+            if any(target.retry and target.screenshots_tried < 2 for target in self.pending_targets()):
                 continue
             if at_bottom:
                 at_bottom = await page.evaluate("() => scrollY + innerHeight >= document.documentElement.scrollHeight - 2")
@@ -775,21 +759,157 @@ class PlacementSearch:
             attempt["inspection"]["scroll_count"] = scrolls
             self.log("scroll_step", opened, scroll_count=scrolls, before=movement["before"], after=settled["y"],
                      document_height=settled["document_height"], at_bottom=at_bottom)
-        problem = observer.target_problem(self.request.publisher_id, self.request.slot_id)
-        if problem:
-            attempt["target_access"] = problem
-            attempt["uninspectable"] = True
-            attempt.update(outcome="target_unverified", reason="The target ad resource is blocked; publisher document access remains separate.")
-            self.incomplete = True
-            self.result["coverage_complete"] = False
+        for target in self.pending_targets():
+            problem = observer.target_problem(target.publisher_id, target.slot_id)
+            if problem:
+                self.target_blocked(attempt, target, problem)
+                continue
+            if observer.worker_seen:
+                self.warn("Worker-mediated traffic was observed; missing attributable network evidence remains unverified.")
+            if target.changed:
+                self.record_target(attempt, target, "target_changed", "The target changed or disappeared during capture; its screenshot was discarded.")
+            elif target.detector.obstructed:
+                self.record_target(attempt, target, "obstructed", "The matching target was covered, clipped, or outside the visible viewport.")
+            elif target.detector.identity_seen:
+                self.record_target(attempt, target, "target_unverified", "Exact identity seen, but a loaded visible creative and attributable successful request were not both verified.")
+            else:
+                self.record_target(attempt, target, "no_matching_tag", NO_MATCH_REASON)
+        self.settle_page_outcome(attempt)
+
+    async def inspect_target(self, opened, stage, target, scan_y):
+        """One scroll step of today's candidate, verification and capture sequence for one
+        pending target. Returns False when inspection of the whole page must stop."""
+        page, observer = opened["page"], opened["observer"]
+        attempt = opened["attempt"]
+        detector = target.detector
+        target.retry = False
+        candidates = await detector.candidates(page, observer)
+        inspection = attempt["inspection"]
+        attempt["identity_seen"] = attempt.get("identity_seen", False) or detector.identity_seen
+        inspection["exact_tag_seen"] = inspection["exact_tag_seen"] or detector.matching_tag_seen
+        inspection["render_association_identified"] = inspection["render_association_identified"] or bool(candidates)
+        try:
+            for candidate in candidates:
+                await candidate.element.scroll_into_view_if_needed(timeout=2000)
+                await candidate.element.evaluate("e => e.scrollIntoView({block:'center', inline:'center', behavior:'instant'})")
+                await asyncio.sleep(min(0.2, self.settings.ad_scroll_pause_ms / 1000))
+                state = await candidate.state()
+                inspection["target_visible"] = inspection["target_visible"] or bool(state.get("visible"))
+                inspection["loaded_media_seen"] = inspection["loaded_media_seen"] or bool(state.get("media"))
+                detector.obstructed = detector.obstructed or state.get("obstructed", False)
+                if not state.get("identity") or not state.get("visible") or not state.get("media"):
+                    continue
+                if target.screenshots_tried >= 2:
+                    continue
+                problem = observer.target_problem(target.publisher_id, target.slot_id)
+                if problem:
+                    self.target_blocked(attempt, target, problem)
+                    return False
+                generation = opened["access_generation"]
+                if not await self.ensure_access(opened):
+                    return False
+                if generation != opened["access_generation"]:
+                    target.changed = True
+                    target.retry = True
+                    break
+                target.screenshots_tried += 1
+                before = await candidate.state()
+                if not all(before.get(key) for key in ("identity", "visible", "media")):
+                    continue
+                try:
+                    image = await page.screenshot(type="png", full_page=False, timeout=5000) if self.request.capture_screenshot else None
+                except PlaywrightError:
+                    if not self.request.capture_recording:
+                        raise ApiError(502, "SCREENSHOT_FAILED", "Could not capture the verified placement.") from None
+                    image = None
+                    self.warn("Screenshot capture failed; recording will still be attempted.")
+                if not await self.ensure_access(opened, recover=False):
+                    return False
+                after = await candidate.state()
+                opened["navigator"].check_current_page()
+                if not all(after.get(key) for key in ("identity", "visible", "media")) or before.get("signature") != after.get("signature"):
+                    target.changed = True
+                    target.retry = True
+                    continue
+                evidence = await candidate.evidence(after, observer)
+                if not evidence["bounding_box"] or not evidence["network"]:
+                    target.changed = True
+                    target.retry = True
+                    continue
+                if self.request.capture_recording:
+                    recording_diagnostics = {"stage": "time_budget"}
+                    attempt["recording"] = recording_diagnostics
+                    try:
+                        capture_budget = min(40, self.remaining() - 2)
+                        if capture_budget < 10:
+                            raise ApiError(408, "RECORDING_BUDGET", "Not enough search time remains for a complete recording.")
+                        # Add bounded capture time only after exact placement verification.
+                        opened["inspection_timer"].reschedule(min(self.deadline, time.monotonic() + capture_budget + 1))
+                        async with asyncio.timeout(capture_budget):
+                            video, metadata = await record_placement(page, candidate, recording_diagnostics)
+                        recording_diagnostics["stage"] = "final_verification"
+                        opened["navigator"].check_current_page()
+                        if not await self.ensure_access(opened, recover=False):
+                            return False
+                        recorded_state = await candidate.state()
+                        if not all(recorded_state.get(key) for key in ("identity", "visible", "media")) or recorded_state.get("signature") != after.get("signature"):
+                            raise ApiError(422, "RECORDING_TARGET_CHANGED", "The target changed while recording.")
+                        target.result["_video_bytes"] = video
+                        target.result["recording"] = metadata
+                        recording_diagnostics.update(stage="completed", status="completed")
+                        if metadata.get("scroll_distance_pixels") == 0:
+                            self.warn("Page boundaries or the ad position prevented safe scrolling; the recording kept the verified ad still.")
+                    except (ApiError, PlaywrightError, OSError, TimeoutError) as error:
+                        code = error.code if isinstance(error, ApiError) else "RECORDING_TIMEOUT" if isinstance(error, TimeoutError) else "RECORDING_BROWSER_ERROR"
+                        recording_diagnostics.update(status="failed", code=code, error_type=type(error).__name__)
+                        if isinstance(error, OSError):
+                            recording_diagnostics["errno"] = error.errno
+                        self.log("recording_failed", opened, code=code, stage=recording_diagnostics["stage"], target=target.key)
+                        message = error.message if isinstance(error, ApiError) else "Recording timed out." if isinstance(error, TimeoutError) else "The browser could not complete recording."
+                        self.warn(f"{message} ({code})" + (" The verified screenshot is preserved." if image else " No verified recording was saved."))
+                        if not image:
+                            self.record_target(attempt, target, "target_unverified", "The placement was observed but no verified recording was saved.")
+                            self.settle_page_outcome(attempt)
+                            return False
+                found_kind = "home" if stage == "home" else attempt["classification"]
+                target.result.update(status="found", found_page_type=found_kind, final_url=page.url, evidence=evidence)
+                target.image = image
+                target.found = True
+                self.record_target(attempt, target, "found", FOUND_REASON)
+                self.settle_page_outcome(attempt)
+                self.log("target_found", opened, target=target.key, remaining_targets=len(self.pending_targets()))
+                await page.evaluate("y => scrollTo(0, y)", scan_y)
+                return True
+        finally:
+            for candidate in candidates:
+                await candidate.element.dispose()
+        return True
+
+    def target_blocked(self, attempt, target, problem):
+        """Today's handling of a blocked ad request for this target's own pair."""
+        attempt["target_access"] = problem
+        attempt["uninspectable"] = True
+        self.record_target(attempt, target, "target_unverified", TARGET_BLOCKED_REASON)
+        self.settle_page_outcome(attempt)
+        self.incomplete = True
+        self.result["coverage_complete"] = False
+
+    @staticmethod
+    def record_target(attempt, target, outcome, reason):
+        attempt["targets"][target.key] = {"outcome": outcome, "reason": reason}
+
+    @staticmethod
+    def settle_page_outcome(attempt):
+        """Page outcome: found if any target was found here, else the first per-target problem."""
+        entries = list(attempt["targets"].values())
+        if not entries:
             return
-        if observer.worker_seen:
-            self.warn("Worker-mediated traffic was observed; missing attributable network evidence remains unverified.")
-        if changed:
-            attempt.update(outcome="target_changed", reason="The target changed or disappeared during capture; its screenshot was discarded.")
-        elif detector.obstructed:
-            attempt.update(outcome="obstructed", reason="The matching target was covered, clipped, or outside the visible viewport.")
-        elif detector.identity_seen:
-            attempt.update(outcome="target_unverified", reason="Exact identity seen, but a loaded visible creative and attributable successful request were not both verified.")
-        else:
-            attempt.update(outcome="no_matching_tag", reason="No exact target placement was observed within this page's inspection limits.")
+        if any(entry["outcome"] == "found" for entry in entries):
+            attempt.update(outcome="found", reason=FOUND_REASON)
+            return
+        for outcome in PAGE_OUTCOME_ORDER:
+            for entry in entries:
+                if entry["outcome"] == outcome:
+                    attempt.update(outcome=outcome, reason=entry["reason"])
+                    return
+        attempt.update(outcome="no_matching_tag", reason=NO_MATCH_REASON)

@@ -10,7 +10,7 @@ from pydantic import SecretStr, ValidationError
 
 from app.config import Settings
 from app.errors import ApiError
-from app.schemas import AdScreenshotRequest
+from app.schemas import AdScreenshotRequest, MultiPlacementRequest, PlacementTarget
 from app.services.ad_search_service import AdSearchService
 from app.services.network_observer import NetworkObserver, redact_url
 from app.services.page_discovery import homepage_url, normalize_url, rank_candidates
@@ -30,6 +30,29 @@ fetch('https://delivery.viewsense.ai/api/v1/request/?pub_id=' + pub + '&slotid='
     ])}};
 });
 """
+# Runs once per placement tag on a page: a function scope avoids redeclaring global consts.
+MULTI_LOADER = """(() => {
+const script = document.currentScript;
+const pub = script.getAttribute('data-pub-id');
+const slotId = script.getAttribute('data-slotid');
+fetch('https://delivery.viewsense.ai/api/v1/request/?pub_id=' + pub + '&slotid=' + slotId + '&token=do-not-retain').then(() => {
+    const container = document.querySelector('[data-pub-id="' + pub + '"][data-slotid="' + slotId + '"]');
+    window.AdServe = window.AdServe || {version:'5.0.0', _state:{config:{publisherId:pub}, slots:new Map()}};
+    window.AdServe._state.slots.set(slotId, {slotId, container, loaded:true, requestUid:'fixture-request'});
+});
+})();
+"""
+
+
+def multi_document(placements, links="", metadata="", spacer_px=0):
+    parts = []
+    for index, (publisher, slot, content) in enumerate(placements):
+        if index and spacer_px:
+            parts.append(f'<div style="height:{spacer_px}px"></div>')
+        parts.append(f'<div data-pub-id="{publisher}" data-slotid="{slot}" style="width:728px;height:90px">{content}</div>'
+                     f'<script src="https://delivery.viewsense.ai/js/adserve.min.js" data-pub-id="{publisher}" data-slotid="{slot}"></script>')
+    return (f'<!doctype html><html><head><title>Publisher fixture</title>{metadata}</head>'
+            f'<body><h1>Publisher news</h1>{links}{"".join(parts)}</body></html>')
 
 
 def document(content="", publisher="24", slot="167", placement=True, metadata="", links="", extra="", wrapper_attributes=""):
@@ -92,6 +115,24 @@ class SearchFixture(unittest.TestCase):
 
     def run_search(self):
         return self.runner.run(self.search())
+
+    def search_many_run(self, targets):
+        test = self
+        self.loader = MULTI_LOADER
+
+        async def install(navigator):
+            await navigator.page.route("**/*", test.fixture_route)
+
+        async def run():
+            request = MultiPlacementRequest(url=HOST + "/", targets=[
+                PlacementTarget(publisher_id=publisher, slot_id=slot) for publisher, slot in targets])
+            service = AdSearchService(self.settings, self.manager, self.assistant)
+            with patch("app.services.ad_search_service.validate_public_url", AsyncMock()), \
+                 patch("app.services.safe_navigation.validate_public_url", AsyncMock()), \
+                 patch("app.services.safe_navigation.SafeNavigator.install", install):
+                return await service.search_many(request)
+
+        return self.runner.run(run())
 
 
 class AdSearchFixtureTests(SearchFixture):
@@ -367,6 +408,87 @@ class AdditionalSearchTests(SearchFixture):
         result, image = self.run_search()
         self.assertEqual(result["found_page_type"], "article")
         self.assertEqual(self.visits, ["/", "/story"])
+
+
+ARTICLE_META = '<meta property="og:type" content="article">'
+TARGETS = [("24", "167"), ("24", "168")]
+
+
+class MultiPlacementFixtureTests(SearchFixture):
+    def test_two_targets_on_homepage_one_visit(self):
+        self.pages["/"] = multi_document([("24", "167", IMAGE), ("24", "168", IMAGE)])
+        results = self.search_many_run(TARGETS)
+        self.assertEqual([r["status"] for r, _ in results], ["found", "found"])
+        self.assertEqual([(r["publisher_id"], r["slot_id"]) for r, _ in results], TARGETS)
+        self.assertTrue(all(image is not None for _, image in results))
+        self.assertEqual(self.visits, ["/"])
+        self.assertEqual(results[0][0]["attempts"][0]["outcome"], "found")
+        self.assertEqual(set(results[0][0]["attempts"][0]["targets"]), {"24/167", "24/168"})
+
+    def test_home_and_article_then_stop(self):
+        self.settings.ad_search_timeout_seconds = 40
+        links = ('<article><h2><a href="/a1">\u09b8\u0982\u09ac\u09be\u09a6 headline 1</a></h2></article>'
+                 '<article><h2><a href="/a2">\u09b8\u0982\u09ac\u09be\u09a6 headline 2</a></h2></article>'
+                 '<nav><a href="/section">Section</a></nav>')
+        self.pages["/"] = multi_document([("24", "167", IMAGE)], links=links)
+        self.pages["/a2"] = multi_document([("24", "168", IMAGE)], metadata=ARTICLE_META)
+        results = self.search_many_run(TARGETS)
+        self.assertEqual([r["status"] for r, _ in results], ["found", "found"])
+        self.assertEqual([r["found_page_type"] for r, _ in results], ["home", "article"])
+        self.assertEqual(self.visits, ["/", "/a1", "/a2"])
+
+    def test_absent_target_is_not_found_single_pass(self):
+        self.pages["/"] = multi_document([("24", "167", IMAGE)], links='<article><h2><a href="/story">News headline</a></h2></article>')
+        results = self.search_many_run(TARGETS)
+        self.assertEqual(results[0][0]["status"], "found")
+        self.assertEqual(results[1][0]["status"], "not_found")
+        self.assertIsNone(results[1][1])
+        self.assertEqual(len(self.visits), len(set(self.visits)))
+        self.assertIn("/story", self.visits)
+
+    def test_same_frame_two_slots_no_cross_evidence(self):
+        self.pages["/"] = multi_document([("24", "167", IMAGE), ("24", "168", IMAGE)])
+        original = self.fixture_route
+
+        async def deny_168(route):
+            url = urlsplit(route.request.url)
+            if url.hostname == "delivery.viewsense.ai" and "slotid=168" in url.query:
+                await route.fulfill(status=403, content_type="application/json", body="{}")
+            else:
+                await original(route)
+
+        self.fixture_route = deny_168
+        results = self.search_many_run(TARGETS)
+        found, other = results[0][0], results[1][0]
+        self.assertEqual(found["status"], "found")
+        self.assertTrue(found["evidence"]["network"])
+        self.assertTrue(all("slotid=167" in record["url"] for record in found["evidence"]["network"]))
+        self.assertNotEqual(other["status"], "found")
+        self.assertIsNone(results[1][1])
+
+    def test_scan_continues_after_capture(self):
+        self.settings.ad_max_scroll_steps = 4
+        self.pages["/"] = multi_document([("24", "167", IMAGE), ("24", "168", IMAGE)], spacer_px=1400)
+        results = self.search_many_run(TARGETS)
+        self.assertEqual([r["status"] for r, _ in results], ["found", "found"])
+        self.assertEqual(self.visits, ["/"])
+
+    def test_per_target_summary_differs(self):
+        self.pages["/"] = multi_document([("24", "167", IMAGE)])
+        results = self.search_many_run(TARGETS)
+        found, other = results[0][0], results[1][0]
+        self.assertEqual(found["summary"], "Verified placement captured.")
+        self.assertNotEqual(other["summary"], found["summary"])
+        self.assertNotIn("captured", other["summary"])
+
+    def test_single_target_api_unchanged(self):
+        self.pages["/"] = document(IMAGE)
+        value = self.run_search()
+        self.assertIsInstance(value, tuple)
+        result, image = value
+        self.assertIsInstance(result, dict)
+        self.assertIsInstance(image, bytes)
+        self.assertEqual(result["status"], "found")
 
 
 class DiscoveryLimitRegressionTests(unittest.TestCase):
