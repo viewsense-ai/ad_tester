@@ -171,8 +171,10 @@ class SpreadsheetCaptures:
                         capture_screenshot=body.capture_screenshot, capture_recording=body.capture_recording), request)
                     by_pair = dict(zip(pairs, outcomes))
                     for row in group:
-                        outcome = by_pair[(row["publisher_id"], row["slot_id"])]
-                        if outcome["error"] is not None:
+                        outcome = by_pair.get((row["publisher_id"], row["slot_id"]))
+                        if outcome is None:
+                            row.update(state="failed", message="This placement search returned no result.")
+                        elif outcome.get("error") is not None:
                             row.update(state="failed", message=outcome["error"].message)
                         else:
                             self.finish(row, outcome["result"], outcome["objects"])
@@ -182,14 +184,17 @@ class SpreadsheetCaptures:
                         row.update(state="pending", message=error.message)
                     raise
                 for row in group:
-                    row.update(state="failed", message=error.message)
+                    if row["state"] == "running":
+                        row.update(state="failed", message=error.message)
             except asyncio.CancelledError:
                 for row in group:
-                    row.update(state="failed", message="The search was interrupted. Other saved screenshots remain available.")
+                    if row["state"] == "running":
+                        row.update(state="failed", message="The search was interrupted. Other saved screenshots remain available.")
                 raise
             except Exception:
                 for row in group:
-                    row.update(state="failed", message="This placement search failed. Other saved screenshots remain available.")
+                    if row["state"] == "running":
+                        row.update(state="failed", message="This placement search failed. Other saved screenshots remain available.")
             return {"batch": self.view(job), "extension_ticket": None}
 
         @app.get("/api/spreadsheet-searches/{identifier}/items/{index}/image")

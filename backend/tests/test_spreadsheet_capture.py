@@ -238,6 +238,28 @@ class SpreadsheetApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.run_item(0)).status_code, 429)
         self.assertEqual(await self.states(), ["pending"] * 4)
 
+    async def test_per_target_error_fails_only_that_row(self):
+        calls = []
+
+        def upload(name, image, captured_at):
+            calls.append(name)
+            if len(calls) == 2:
+                raise ApiError(503, "UPLOAD_FAILED", "Screenshot upload failed.")
+            return "http://localhost:9000/preview", "http://localhost:9000/download"
+
+        self.storage.upload = upload
+        await self.run_item(0)
+        self.assertEqual(await self.states(), ["completed", "failed", "completed", "completed"])
+
+    async def test_too_few_outcomes_keep_finished_rows(self):
+        async def short(request):
+            return (await self.capture_group(request))[:2]
+
+        self.search_many.side_effect = short
+        response = await self.run_item(0)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(await self.states(), ["completed", "completed", "failed", "failed"])
+
     async def test_extension_method_still_one_row(self):
         response = await self.run_item(0, "extension")
         self.assertIsNotNone(response.json()["extension_ticket"])
