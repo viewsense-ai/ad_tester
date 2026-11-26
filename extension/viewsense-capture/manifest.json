@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "ViewSense Capture Fallback",
+  "version": "1.3.1",
+  "description": "User-started placement search and verified viewport capture in your Chrome session.",
+  "minimum_chrome_version": "119",
+  "permissions": ["scripting", "tabs", "webRequest", "webNavigation", "declarativeNetRequest", "debugger"],
+  "action": {"default_title": "ViewSense: automatic screenshot and video capture"},
+  "host_permissions": ["<all_urls>"],
+  "background": {"service_worker": "background.js"},
+  "content_scripts": [{
+    "matches": ["http://localhost/*", "http://127.0.0.1/*"],
+    "js": ["bridge.js"],
+    "run_at": "document_idle"
+  }],
+  "incognito": "not_allowed"
+}

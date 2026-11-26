@@ -1,0 +1,6 @@
+# Compatibility entry point. Prefer running Compose from the project root.
+# Keep the same project name and named volume whichever entry point is used.
+name: ad_tester-main
+include:
+  - path: ../../compose.yaml
+    env_file: .env.minio

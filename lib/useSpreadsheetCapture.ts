@@ -1,0 +1,145 @@
+"use client";
+
+import { useRef, useState } from "react";
+import { contactCaptureExtension } from "@/lib/extensionCapture";
+import type { CaptureOptions } from "@/lib/screenshotApi";
+import {
+  batchRequest, downloadBatchFile, extractSpreadsheet,
+  type BatchTicket, type SpreadsheetBatch,
+} from "@/lib/spreadsheetApi";
+
+const pause = (milliseconds: number) => new Promise(resolve => window.setTimeout(resolve, milliseconds));
+
+export function useSpreadsheetCapture(disabled: boolean) {
+  const [batch, setBatch] = useState<SpreadsheetBatch | null>(null);
+  const [ticket, setTicket] = useState<BatchTicket | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const [downloading, setDownloading] = useState(false);
+  const locked = useRef(false);
+  const captured = batch?.items.filter(item => item.result?.status === "found" && (item.result.screenshot || item.result.recording)).length || 0;
+  const finished = batch?.items.filter(item => !["pending", "running"].includes(item.state)).length || 0;
+  const pending = batch?.items.some(item => item.state === "pending");
+
+  function setWorking(value: boolean) {
+    locked.current = value;
+    setBusy(value);
+  }
+
+  async function upload(file?: File) {
+    if (!file || disabled || locked.current) return;
+    if (!file.name.toLowerCase().endsWith(".xlsx") || file.size > 5_000_000) {
+      setError("Choose an .xlsx workbook up to 5 MB.");
+      return;
+    }
+    setWorking(true);
+    setError("");
+    setBatch(null);
+    setTicket(null);
+    setMessage("Reading spreadsheet...");
+    try {
+      const data = await extractSpreadsheet(file);
+      setBatch(data);
+      setTicket({ id: data.id, token: data.token });
+      setMessage(`${data.items.length} placements ready. Choose either search button below.`);
+    } catch (error) {
+      setMessage("");
+      setError(error instanceof Error ? error.message : "Could not read the spreadsheet.");
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  async function run(method: "extension" | "playwright", options: CaptureOptions) {
+    if (!ticket || !batch || disabled || locked.current) return;
+    setWorking(true);
+    setRunning(true);
+    setError("");
+    try {
+      if (method === "extension") {
+        const extension = await contactCaptureExtension("ping");
+        if (options.capture_recording && (!extension.automatic_recording || extension.recording_duration_seconds !== 8)) throw new Error("Reload the ViewSense extension in chrome://extensions, and refresh this page to enable eight-second MP4 recording.");
+      }
+      let current: SpreadsheetBatch = await batchRequest(ticket);
+      // A lost HTTP acknowledgement must not start a second search for the same placement.
+      for (let poll = 0; current.items.some(item => item.state === "running") && poll < 220; poll++) {
+        setMessage("Waiting for the existing placement search to finish...");
+        await pause(1000);
+        current = await batchRequest(ticket);
+        setBatch(current);
+      }
+      if (current.items.some(item => item.state === "running")) {
+        throw new Error("The previous search is still running. Saved screenshots remain downloadable; wait for that search before continuing.");
+      }
+      for (const placement of current.items) {
+        // A prior result can stop unvisited placements when a host-wide restriction is evidenced.
+        if (current.items[placement.index].state !== "pending") continue;
+        setMessage(`Searching placement ${placement.index + 1} of ${current.items.length}...`);
+        setBatch({ ...current, items: current.items.map(item => item.index === placement.index ? {
+          ...item, state: "running", message: "Searching homepage, articles, then categories...",
+        } : item) });
+        const started = await batchRequest(ticket, `/items/${placement.index}/run`, { method, ...options });
+        current = started.batch;
+        setBatch(current);
+        if (started.extension_ticket) {
+          try {
+            // The preceding worker may still be returning focus and releasing its tab.
+            for (let attempt = 0; ; attempt++) {
+              try {
+                await contactCaptureExtension("start", started.extension_ticket);
+                break;
+              } catch (error) {
+                if (attempt >= 12 || !(error instanceof Error) || !error.message.includes("already running")) throw error;
+                await pause(500);
+              }
+            }
+          } catch {
+            // Only abandon a job that never started. An uncertain acknowledgement must not cause duplicate searches.
+            try { current = await batchRequest(ticket, `/items/${placement.index}/abandon`, {}); } catch { /* Poll the existing job. */ }
+          }
+          for (let poll = 0; current.items[placement.index].state === "running" && poll < 220; poll++) {
+            await pause(1000);
+            current = await batchRequest(ticket);
+            setBatch(current);
+          }
+          if (current.items[placement.index].state === "running") {
+            throw new Error("The extension has not finished. Other screenshots are saved; check its publisher tab before starting again.");
+          }
+          await pause(500);
+        }
+        setBatch(current);
+      }
+      setMessage("Search finished. Verified captures are ready to download.");
+    } catch (error) {
+      setMessage("");
+      setError(error instanceof Error ? error.message : "The batch could not continue.");
+      try { setBatch(await batchRequest(ticket)); } catch { /* Keep the successful results already displayed. */ }
+    } finally {
+      setWorking(false);
+      setRunning(false);
+    }
+  }
+
+  async function download(path: string, filename: string) {
+    if (!ticket || downloading) return;
+    setDownloading(true);
+    setError("");
+    try { await downloadBatchFile(ticket, path, filename); }
+    catch (error) { setError(error instanceof Error ? error.message : "Download failed. Try again."); }
+    finally { setDownloading(false); }
+  }
+
+  function clear() {
+    if (locked.current || disabled) return;
+    setBatch(null);
+    setTicket(null);
+    setMessage("");
+    setError("");
+  }
+
+  return { batch, busy, running, error, message, downloading, captured, finished, pending, upload, run, download, clear };
+}
+
+export type SpreadsheetCaptureState = ReturnType<typeof useSpreadsheetCapture>;
