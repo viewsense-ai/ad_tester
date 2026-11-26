@@ -2,6 +2,7 @@
 
 > **Scope.** This document covers only the **Site Checks** tool (`/sites`, titled "Placement capture" in the UI). The Ad Tag Taster at `/` is out of scope except where code is shared.
 > **Audience.** The project lead. Every claim points to a `file:line` in the current branch (`sadat-screenshot-record`, 2026-11-26).
+> **Diagrams.** Each diagram is an SVG image in `docs/screen-capture/`, so it displays in any Markdown viewer. The editable Mermaid source sits in a collapsed block under each image.
 > **Ground truth.** Where `README.md` / `AGENTS.md` disagree with code, this document follows the code and lists the drift in [§7 Audit](#7-audit-findings).
 
 ---
@@ -75,6 +76,11 @@ UI copy for each status lives in `components/CaptureResult.tsx:8-15`. The extens
 
 ## 2. System architecture
 
+![System architecture](docs/screen-capture/01-architecture.svg)
+
+<details>
+<summary>Mermaid source (System architecture)</summary>
+
 ```mermaid
 flowchart LR
   subgraph Browser["User's Chrome"]
@@ -114,6 +120,8 @@ flowchart LR
   STORE --> MINIO
   UI -- "signed preview/download URLs" --> MINIO
 ```
+
+</details>
 
 ### Components
 
@@ -242,6 +250,11 @@ Behaviour rules:
 
 **Chain:** `SiteChecker.capture()` → `findAndCaptureAd()` (`lib/screenshotApi.ts:152-154`) → `requestPlacement("/api/ad-screenshots", input, 360000)` (`lib/screenshotApi.ts:156-176`) → `POST /api/ad-screenshots` (`backend/app/main.py:172-176`) → `capture_placement()` (`main.py:178-191`) → `AdSearchService.search()` → `PlacementSearch.run()` (`ad_search_service.py:31-33`, `:126`) → `store_ad_result()` (`main.py:133-170`) → MinIO.
 
+![Single search with Playwright](docs/screen-capture/02-playwright-search.svg)
+
+<details>
+<summary>Mermaid source (Single search with Playwright)</summary>
+
 ```mermaid
 sequenceDiagram
   autonumber
@@ -273,10 +286,11 @@ sequenceDiagram
   S-->>API: result + PNG (+ MP4 bytes)
   API->>M: Upload PNG / MP4 (only if found)
   M-->>API: Presigned preview + download URLs
-  API->>API: Maybe attach extension_retry ticket
   API-->>UI: JSON result
   UI->>UI: Check evidence flags, render CaptureResult
 ```
+
+</details>
 
 **Client validation of the response** (`lib/screenshotApi.ts:178-195`): status must be one of the six values and `attempts` must be an array; when `found`, at least one media object plus `evidence.identity_match`, `viewsense_network_seen` and `rendered_element_verified` must all be true.
 
@@ -307,6 +321,11 @@ sequenceDiagram
 | Timeouts | ping re-sent every 1 s, 8 s total; start 4 s | | `lib/extensionCapture.ts:8-13` |
 
 #### Flow
+
+![Search with the Chrome extension](docs/screen-capture/03-extension-search.svg)
+
+<details>
+<summary>Mermaid source (Search with the Chrome extension)</summary>
 
 ```mermaid
 sequenceDiagram
@@ -354,7 +373,14 @@ sequenceDiagram
   UI->>UI: Render CaptureResult
 ```
 
+</details>
+
 #### Ticket lifecycle (backend, `extension_capture.py`)
+
+![Extension ticket lifecycle](docs/screen-capture/04-extension-ticket-states.svg)
+
+<details>
+<summary>Mermaid source (Extension ticket lifecycle)</summary>
 
 ```mermaid
 stateDiagram-v2
@@ -368,6 +394,8 @@ stateDiagram-v2
   pending --> [*]: 1200 s deadline, pruned
   running --> [*]: 1200 s deadline, pruned
 ```
+
+</details>
 
 Key backend rules:
 
@@ -408,6 +436,11 @@ Selected with **Screen record (8s)**, alone or with Screenshot. Recording only h
 | Validation | MP4 duration 7.96–8.08 s, ≤ 12 MB (`recording_service.py:16-27`) | backend accepts 8000–12000 ms of frames (`recording_service.py:65`) |
 | Cleanup | `screencast.stop()` bounded 20 s, scroll restored | `stopScreencast`, `debugger.detach` in `finally` (`recording.js:141-152`) |
 
+![8-second recording](docs/screen-capture/05-recording.svg)
+
+<details>
+<summary>Mermaid source (8-second recording)</summary>
+
 ```mermaid
 sequenceDiagram
   autonumber
@@ -435,6 +468,8 @@ sequenceDiagram
   S->>S: Final re-check else RECORDING_TARGET_CHANGED 422
 ```
 
+</details>
+
 **Failure handling** (`ad_search_service.py:735-747`): recording fails but a screenshot exists → status stays `found` with a warning; no screenshot → `target_unverified`. Storage partial failure → warning "One requested output could not be saved…" (`main.py:168-169`).
 
 **Extension recording requirements.** The page refuses to start if the extension does not report `automatic_recording` and `recording_duration_seconds === 8` (`components/SiteChecker.tsx:35-37`). Chrome shows its debugging banner while the debugger is attached, and the publisher tab must stay active (`README.md:71-73`).
@@ -461,6 +496,11 @@ sequenceDiagram
 Gemini receives the parsed cells, tags and websites (as data, with a system instruction that the content is untrusted) and returns a strict JSON `WorkbookMapping` of `{tag_id, website_id}` pairs (`workbook_extractor.py:87-103`). `validate_mapping` rejects unknown/repeated tags and requires every tag to be mapped (`:43-59`). Each resulting URL then passes `validate_public_url` (`:121-122`). There is **no deterministic fallback**: without a key the upload fails with 503 `GEMINI_NOT_CONFIGURED` (`:109-110`). Timeouts are hard-coded at 30 s per call and 35 s total with one retry on 5xx (`:66-76`, `:84`, `:114`).
 
 #### Batch run
+
+![XLSX batch run](docs/screen-capture/06-batch-run.svg)
+
+<details>
+<summary>Mermaid source (XLSX batch run)</summary>
 
 ```mermaid
 sequenceDiagram
@@ -496,7 +536,14 @@ sequenceDiagram
   API-->>UI: placement-screenshots.zip (stored, streamed)
 ```
 
+</details>
+
 #### Item states
+
+![Batch item states](docs/screen-capture/07-batch-item-states.svg)
+
+<details>
+<summary>Mermaid source (Batch item states)</summary>
 
 ```mermaid
 stateDiagram-v2
@@ -510,6 +557,8 @@ stateDiagram-v2
   failed --> [*]
   skipped --> [*]
 ```
+
+</details>
 
 Notes:
 
@@ -525,6 +574,11 @@ Notes:
 
 This is the core of Site Checks: **is this exact placement really rendered and visible?** The same rules are implemented twice — in Python + injected JS for Playwright (`viewsense_detector.py`, `placement_candidates.js`, `placement_state.js`) and in the extension's `inspector-template.js` / `background.js`.
 
+![Ad detection and verification](docs/screen-capture/08-detection.svg)
+
+<details>
+<summary>Mermaid source (Ad detection and verification)</summary>
+
 ```mermaid
 flowchart TD
   A["Page loaded, access permitted"] --> B["Dismiss known overlay<br/>(max 2 tries)"]
@@ -536,7 +590,7 @@ flowchart TD
   D -->|"none"| N["Scroll 70% viewport<br/>(max 12 steps)"]
   E["Same frame has matching ViewSense<br/>/api/v1/request/ 2xx, no challenge?"] -->|no| N
   E -->|yes| F["Scroll into view, read state"]
-  F --> G{"Box >= 8x8, >=90% visible,<br/>4 of 5 hit points, opacity >= 0.1?"}
+  F --> G{"Box ≥ 8x8, ≥ 90% visible,<br/>4 of 5 hit points, opacity ≥ 0.1?"}
   G -->|no| O["outcome: obstructed"]
   G -->|yes| H{"Media loaded?<br/>img / video / svg / canvas / iframe content"}
   H -->|no| N
@@ -549,6 +603,8 @@ flowchart TD
   L --> FOUND["status: found + evidence"]
   N --> C
 ```
+
+</details>
 
 **Network recognition** (`backend/app/services/network_observer.py`):
 
@@ -579,6 +635,11 @@ Only loader v5 gets methods 1–2; other loader versions rely on method 3 plus t
 
 ### 4.6 Navigation, page discovery, Gemini ranking and access recovery
 
+![Navigation, discovery and recovery](docs/screen-capture/09-navigation.svg)
+
+<details>
+<summary>Mermaid source (Navigation, discovery and recovery)</summary>
+
 ```mermaid
 flowchart TD
   H["Visit homepage"] --> AC{"Access permitted?<br/>accessible or consent_required"}
@@ -600,6 +661,8 @@ flowchart TD
   ART --> CAT["Up to 2 categories (deferred first)"]
   CAT --> FIN["finish(): not_found / blocked / incomplete /<br/>target_unverified / budget_exhausted"]
 ```
+
+</details>
 
 **Discovery** (`backend/app/services/page_discovery.py`):
 
@@ -636,6 +699,11 @@ Budgets: 20 s per page, 40 s per search (`config.py:55-56`); timeout → `budget
 
 ### 4.7 Storage and signed links (MinIO)
 
+![Storage and signed links](docs/screen-capture/10-storage.svg)
+
+<details>
+<summary>Mermaid source (Storage and signed links)</summary>
+
 ```mermaid
 sequenceDiagram
   autonumber
@@ -656,6 +724,8 @@ sequenceDiagram
   UI->>M: GET preview / download (until expiry)
 ```
 
+</details>
+
 - Client: `Minio(endpoint, …, region="us-east-1")` with urllib3 total timeout `STORAGE_TIMEOUT_SECONDS`, no retries (`storage_service.py:11-24`).
 - The bucket must be **private**: if any policy exists the service refuses (`:35-41`).
 - Object key: `screenshots/{YYYY/MM/DD}/{uuid4}.png|.mp4` (`main.py:152`, `extension_capture.py:313`).
@@ -668,9 +738,14 @@ sequenceDiagram
 
 ### 4.8 Safety, limits and concurrency
 
+![Safety and concurrency gate](docs/screen-capture/11-safety.svg)
+
+<details>
+<summary>Mermaid source (Safety and concurrency gate)</summary>
+
 ```mermaid
 flowchart LR
-  REQ["Incoming capture request"] --> CAP{"active_captures <<br/>MAX_CONCURRENT_CAPTURES?"}
+  REQ["Incoming capture request"] --> CAP{"active_captures below<br/>MAX_CONCURRENT_CAPTURES?"}
   CAP -->|no| R429["429 CAPACITY_BUSY<br/>Retry-After 3"]
   CAP -->|yes| URL["validate_public_url<br/>scheme, host, DNS, every IP global"]
   URL -->|fail| R400["400 INVALID_URL /<br/>DESTINATION_BLOCKED, 502 DNS_FAILED"]
@@ -680,6 +755,8 @@ flowchart LR
   RUN -->|"client gone"| R499["cancel, wait 10 s, 499"]
   RUN --> REL["finally: active_captures -= 1"]
 ```
+
+</details>
 
 **URL safety** (`backend/app/services/url_safety.py`): only http/https; host required; no userinfo, whitespace or backslash; `localhost`, `*.localhost`, `*.local`, `*.internal` blocked by name (`:23`); IPv4-mapped IPv6 unwrapped, any non-global or multicast address rejected (`:28`); hostnames resolved with `getaddrinfo` (5 s) and **every** address must pass (`:36-46`).
 
@@ -867,10 +944,17 @@ Before the FastAPI rewrite, Site Checks ran entirely inside Next.js. That code i
 | `app/api/sites/check/route.ts` | `POST`, one page per call, no persistence, lazy-imports the runner (`:41`). |
 | `app/api/sites/batches/route.ts`, `[id]/route.ts` | List, save (≤ 300 pages) and delete batch history. No auth. |
 
+![Legacy Next.js stack](docs/screen-capture/12-legacy.svg)
+
+<details>
+<summary>Mermaid source (Legacy Next.js stack)</summary>
+
 ```mermaid
 flowchart LR
   X["(no caller in the live UI)"] -.-> C["POST /api/sites/check"] --> SR["lib/siteRunner.ts"] --> PW["playwright-core / @sparticuz/chromium"]
   X -.-> BT["/api/sites/batches"] --> DB["lib/siteDb.ts"] --> ST["lib/store.ts (Redis or memory)"]
 ```
+
+</details>
 
 **Recommendation:** either delete the legacy stack (`lib/siteRunner.ts`, `lib/siteDb.ts`, `app/api/sites/**`) and the matching AGENTS.md and README sections, or move it behind a clearly named legacy route. While it stays, its unauthenticated routes add SSRF surface on the Next.js server: a cross-origin `text/plain` POST is accepted, and `169.254.169.254` is not blocked.
