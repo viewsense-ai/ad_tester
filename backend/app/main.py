@@ -190,8 +190,48 @@ def create_app(settings=None, capture_service=None, storage_service=None, ad_sea
         finally:
             active_captures -= 1
 
+    async def capture_placements(body, request):
+        """One website search for several targets. Returns one {"result", "objects", "error"}
+        per target in request order; a storage failure affects only its own target."""
+        nonlocal active_captures
+        if active_captures >= settings.max_concurrent_captures:
+            raise ApiError(429, "CAPACITY_BUSY", "A capture or search is already running. Please retry shortly.")
+        active_captures += 1
+        try:
+            await validate_public_url(body.url.strip())
+            await asyncio.to_thread(storage_service.ensure_bucket)
+            create = getattr(ad_search_service, "create", None)
+            search = create(body) if create else None
+            operation = search.run() if search else ad_search_service.search_many(body)
+            disconnected = None
+            try:
+                found = await run_until_disconnect(request, operation)
+            except ApiError as error:
+                # A disconnect must not discard verified captures the search already holds.
+                if error.code != "CLIENT_DISCONNECTED" or search is None:
+                    raise
+                disconnected = error
+                found = search.outcomes()
+            outcomes = []
+            for result, image in found:
+                objects = {}
+                error = None
+                if disconnected and result.get("status") != "found":
+                    error = disconnected
+                else:
+                    try:
+                        result = await store_ad_result(result, image, body, objects)
+                    except ApiError as caught:
+                        error = caught
+                outcomes.append({"result": result, "objects": objects, "error": error})
+            return outcomes
+        finally:
+            active_captures -= 1
+
+    app.state.capture_placements = capture_placements
     spreadsheet_captures = SpreadsheetCaptures(
         workbook_extractor or WorkbookExtractor(settings), storage_service, extension_captures, capture_placement,
+        capture_placements,
     )
     spreadsheet_captures.register(app)
     return app

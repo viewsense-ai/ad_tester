@@ -22,11 +22,12 @@ class BatchMethod(CaptureOptions):
 
 
 class SpreadsheetCaptures:
-    def __init__(self, extractor, storage, extension, capture):
+    def __init__(self, extractor, storage, extension, capture, capture_many=None):
         self.extractor = extractor
         self.storage = storage
         self.extension = extension
         self.capture = capture
+        self.capture_many = capture_many
         self.jobs = {}
         self.extracting = False
 

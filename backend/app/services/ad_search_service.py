@@ -33,9 +33,11 @@ class AdSearchService:
     async def search(self, request):
         return (await self.search_many(MultiPlacementRequest.from_single(request)))[0]
 
+    def create(self, request):
+        return PlacementSearch(self.settings, self.browser_service, self.assistant, request)
+
     async def search_many(self, request):
-        search = PlacementSearch(self.settings, self.browser_service, self.assistant, request)
-        return await search.run()
+        return await self.create(request).run()
 
 
 FOUND_REASON = "Exact placement, successful ViewSense request, and visible loaded creative verified."
@@ -325,6 +327,14 @@ class PlacementSearch:
                     target.result[key] = copy.deepcopy(self.result[key])
             output.append((target.result, target.image if target.found else None))
         return output
+
+    def outcomes(self):
+        """Current (result, image) per target in request order; safe to call mid-search.
+        Targets already found carry their final found result and screenshot."""
+        for target in self.targets:
+            if target.found:
+                self.finish_target(target)
+        return self.results()
 
     async def prepare_candidates(self):
         candidates = rank_candidates(self.links, self.homepage)
