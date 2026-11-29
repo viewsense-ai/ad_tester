@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 from fastapi import Request
 
 from app.errors import ApiError
-from app.schemas import AdScreenshotRequest
+from app.schemas import AdScreenshotRequest, MultiPlacementRequest
 from app.services.recording_service import normalize_recording, encode_screencast_frames
 from app.services.page_discovery import homepage_url, rank_candidates, same_publisher
 from app.services.navigation_assistant import ordered_candidates
@@ -84,12 +84,22 @@ class ExtensionCaptures:
         self.prune()
         if len(self.jobs) >= 32:
             raise ApiError(429, "CAPACITY_BUSY", "Too many extension searches are pending. Please try again later.")
+        if isinstance(request, AdScreenshotRequest):
+            request = MultiPlacementRequest.from_single(request)
         identifier, token = str(uuid4()), secrets.token_urlsafe(32)
         request = request.model_copy(update={"url": request.url.strip()})
+        targets = [{"publisher_id": target.publisher_id, "slot_id": target.slot_id, "state": "pending",
+                    "result": None, "object_name": None, "recording_object_name": None, "busy": False}
+                   for target in request.targets]
         self.jobs[identifier] = {"token": token, "deadline": time.monotonic() + 1200,
-            "request": request, "state": "pending", "result": None, "message": "Ready for extension search.",
-            "attempts": [], "busy": False}
+            "request": request, "targets": targets, "state": "pending", "result": None,
+            "message": "Ready for extension search.", "attempts": [], "busy": False}
         return {"id": identifier, "token": token}
+
+    @staticmethod
+    def target_result(job, index):
+        targets = job.get("targets") or []
+        return targets[index]["result"] if 0 <= index < len(targets) else None
 
     def authorize(self, identifier, request):
         job = self.jobs.get(identifier)
@@ -127,7 +137,8 @@ class ExtensionCaptures:
         @app.get("/api/extension-searches/{identifier}")
         async def status(identifier: str, request: Request):
             job = self.authorize(identifier, request)
-            return {"state": job["state"], "message": job["message"], "result": job["result"]}
+            return {"state": job["state"], "message": job["message"], "result": job["result"],
+                    "results": [target["result"] for target in job["targets"]]}
 
         @app.post("/api/extension-searches/{identifier}/start")
         async def start(identifier: str, request: Request):
@@ -141,9 +152,15 @@ class ExtensionCaptures:
                 job["state"] = "pending"
                 raise
             job.update(state="running", started=time.monotonic(), message="Extension is searching in your Chrome session.")
-            return {**job["request"].model_dump(), "homepage_url": homepage_url(job["request"].url),
+            first = job["targets"][0]
+            return {**job["request"].model_dump(exclude={"targets"}),
+                    "publisher_id": first["publisher_id"], "slot_id": first["slot_id"],
+                    "targets": [{"index": index, "publisher_id": target["publisher_id"], "slot_id": target["slot_id"]}
+                                for index, target in enumerate(job["targets"])],
+                    "homepage_url": homepage_url(job["request"].url),
                     "max_articles": self.settings.ad_max_articles, "max_categories": self.settings.ad_max_categories,
-                    "max_scrolls": self.settings.ad_max_scroll_steps, "timeout_seconds": 180}
+                    "max_scrolls": self.settings.ad_max_scroll_steps, "timeout_seconds": 180,
+                    "capture_extension_seconds": 45, "ceiling_seconds": 330}
 
         @app.post("/api/extension-searches/{identifier}/check-url")
         async def check_url(identifier: str, request: Request):
@@ -178,17 +195,35 @@ class ExtensionCaptures:
             return {"articles": [item["url"] for item in articles[:self.settings.ad_max_articles]],
                     "categories": [item["url"] for item in categories[:self.settings.ad_max_categories]]}
 
+        @app.post("/api/extension-searches/{identifier}/found")
+        async def found(identifier: str, request: Request):
+            job = self.authorize(identifier, request)
+            if job["state"] != "running" or job["busy"]:
+                raise ApiError(409, "EXTENSION_JOB_USED", "This extension search is not accepting another result.")
+            body = await self.body(request)
+            index = body.get("target_index")
+            if type(index) is not int or not 0 <= index < len(job["targets"]):
+                raise ApiError(422, "INVALID_EXTENSION_RESULT", "Unknown placement target.")
+            target = job["targets"][index]
+            # Re-checked after the body arrives: the job may have closed or the pair been stored meanwhile.
+            if job["state"] != "running" or job["busy"] or target["state"] != "pending" or target["busy"]:
+                raise ApiError(409, "EXTENSION_JOB_USED", "This placement already has a result.")
+            target["busy"] = True
+            try:
+                await self.store_found(job, index, body)
+            finally:
+                target["busy"] = False
+            return {"saved": True}
+
         @app.post("/api/extension-searches/{identifier}/finish")
         async def finish(identifier: str, request: Request):
             job = self.authorize(identifier, request)
-            if job["state"] != "running" or job["busy"]:
+            if job["state"] != "running" or job["busy"] or any(target["busy"] for target in job["targets"]):
                 raise ApiError(409, "EXTENSION_JOB_USED", "This extension search is not accepting another result.")
             job["busy"] = True
             try:
                 body = await self.body(request)
-                result = await self.complete(job, body)
-                job.update(state="completed", result=result, message=result["summary"])
-                return {"saved": result["status"] == "found"}
+                return await self.close(job, body)
             finally:
                 job["busy"] = False
 
@@ -204,15 +239,35 @@ class ExtensionCaptures:
             job["message"] = messages[body["stage"]]
             return {"ok": True}
 
-    async def complete(self, job, body):
-        request = job["request"]
+    async def close(self, job, body):
+        """Close the job. Every still-pending target gets the given outcome; a found-style body
+        (extension 1.3.x) is first stored as target 0's capture."""
         status = body.get("status")
         if status not in ("found", "not_found", "blocked", "budget_exhausted", "incomplete"):
             raise ApiError(422, "INVALID_EXTENSION_RESULT", "Unknown extension outcome.")
+        first = job["targets"][0]
+        if status == "found" and first["state"] == "pending":
+            await self.store_found(job, 0, body)
+        outcome = "not_found" if status == "found" else status
+        settled = [(target, await self.base_result(job, target, body, outcome))
+                   for target in job["targets"] if target["state"] == "pending"]
+        for target, result in settled:
+            target.update(state="failed", result=result)
+        found = sum(target["state"] == "found" for target in job["targets"])
+        if len(job["targets"]) == 1:
+            message = first["result"]["summary"]
+        else:
+            message = f"Extension search finished: {found} of {len(job['targets'])} placements saved."
+        job.update(state="completed", result=first["result"], message=message,
+                   object_name=first["object_name"], recording_object_name=first["recording_object_name"])
+        return {"saved": found > 0}
+
+    async def base_result(self, job, target, body, status):
+        request = job["request"]
         final_url = body.get("final_url") or homepage_url(request.url)
         await self.validate_page(job, final_url)
         result = {"status": status, "requested_url": request.url, "homepage_url": homepage_url(request.url),
-            "publisher_id": request.publisher_id, "slot_id": request.slot_id, "final_url": final_url,
+            "publisher_id": target["publisher_id"], "slot_id": target["slot_id"], "final_url": final_url,
             "found_page_type": None, "captured_at": None, "screenshot": None, "evidence": None,
             "attempts": [], "warnings": [], "browser_mode": "chrome_extension",
             "summary": "Extension search ended without a verified screenshot."}
@@ -227,8 +282,14 @@ class ExtensionCaptures:
                 "classification": "unknown", "visit_id": str(attempt.get("visit_id", ""))[:100],
                 "outcome": str(attempt.get("outcome", ""))[:40], "reason": str(attempt.get("reason", ""))[:240],
                 "duration_ms": max(0, min(180000, attempt.get("duration_ms", 0))) if isinstance(attempt.get("duration_ms", 0), (int, float)) else 0})
-        if status != "found":
-            return result
+        return result
+
+    async def store_found(self, job, index, body):
+        """Verify one pair's evidence, upload its captures and mark that target found.
+        On ApiError the target stays pending."""
+        request = job["request"]
+        target = job["targets"][index]
+        result = await self.base_result(job, target, body, "found")
         evidence = body.get("evidence")
         if not isinstance(evidence, dict) or not isinstance(evidence.get("network"), dict):
             raise ApiError(422, "UNVERIFIED_EXTENSION_CAPTURE", "Missing extension evidence.")
@@ -238,11 +299,11 @@ class ExtensionCaptures:
             query = parse_qs(url.query)
             valid = (url.scheme == "https" and (url.hostname or "").endswith(".viewsense.ai")
                      and url.path.startswith("/api/v1/request/")
-                     and query.get("pub_id", query.get("publisher_id")) == [request.publisher_id]
-                     and query.get("slotid") == [request.slot_id]
+                     and query.get("pub_id", query.get("publisher_id")) == [target["publisher_id"]]
+                     and query.get("slotid") == [target["slot_id"]]
                      and 200 <= network.get("status", 0) < 300
                      and not network.get("challenge")
-                     and evidence.get("publisher_id") == request.publisher_id and evidence.get("slot_id") == request.slot_id
+                     and evidence.get("publisher_id") == target["publisher_id"] and evidence.get("slot_id") == target["slot_id"]
                      and evidence.get("identity_match") is True and evidence.get("rendered_element_verified") is True
                      and type(evidence.get("frame_id")) is int and evidence["frame_id"] >= 0
                      and evidence.get("frame_id") == network.get("frame_id")
@@ -309,6 +370,7 @@ class ExtensionCaptures:
             except ApiError as error:
                 errors.append(error)
         await asyncio.to_thread(self.storage.ensure_bucket)
+        names = {}
         for kind, content, extension, content_type, metadata in outputs:
             name = f"screenshots/{captured_at:%Y/%m/%d}/{uuid4()}.{extension}"
             try:
@@ -319,7 +381,7 @@ class ExtensionCaptures:
             except ApiError as error:
                 errors.append(error)
                 continue
-            job["object_name" if kind == "screenshot" else "recording_object_name"] = name
+            names["object_name" if kind == "screenshot" else "recording_object_name"] = name
             result[kind] = {**metadata, "preview_url": preview, "download_url": download,
                             "content_type": content_type, "size_bytes": len(content),
                             "expires_at": (captured_at + timedelta(seconds=self.settings.screenshot_url_expiry_seconds)).isoformat()}
@@ -329,4 +391,10 @@ class ExtensionCaptures:
             result["warnings"].extend(error.message for error in errors)
             result["warnings"].append("The other verified capture is available.")
         result["summary"] = "Extension verified the placement and saved its capture."
+        target.update(state="found", result=result, **names)
+        if index == 0:
+            job.update(names)
+        if len(job["targets"]) > 1:
+            found = sum(item["state"] == "found" for item in job["targets"])
+            job["message"] = f"Extension saved {found} of {len(job['targets'])} placements."
         return result

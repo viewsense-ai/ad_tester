@@ -180,6 +180,95 @@ class ExtensionCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json()["articles"], [self.original["requested_url"] + "article"])
         self.assertEqual(response.json()["categories"], [self.original["requested_url"] + "section"])
 
+    def issue_pair(self):
+        from app.schemas import MultiPlacementRequest, PlacementTarget
+        ticket = self.jobs.issue(MultiPlacementRequest(url=self.original["requested_url"], targets=[
+            PlacementTarget(publisher_id="3", slot_id="213"), PlacementTarget(publisher_id="3", slot_id="214")]))
+        return "/api/extension-searches/" + ticket["id"], {"Authorization": "Bearer " + ticket["token"]}, ticket
+
+    def found(self, index, slot_id):
+        body = self.capture()
+        body["target_index"] = index
+        body["evidence"]["slot_id"] = slot_id
+        body["evidence"]["network"]["url"] = "https://delivery.viewsense.ai/api/v1/request/?pub_id=3&slotid=" + slot_id
+        return body
+
+    async def test_found_stores_one_pair_while_running(self):
+        path, headers, _ = self.issue_pair()
+        self.assertEqual((await self.client.post(path + "/start", headers=headers)).status_code, 200)
+        response = await self.client.post(path + "/found", headers=headers, json=self.found(1, "214"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"saved": True})
+        status = (await self.client.get(path, headers=headers)).json()
+        self.assertEqual(status["state"], "running")
+        self.assertIsNone(status["results"][0])
+        self.assertEqual(status["results"][1]["status"], "found")
+        self.assertEqual(status["results"][1]["slot_id"], "214")
+        self.assertIsNotNone(status["results"][1]["screenshot"])
+
+    async def test_found_rejects_evidence_for_another_pair(self):
+        path, headers, ticket = self.issue_pair()
+        await self.client.post(path + "/start", headers=headers)
+        response = await self.client.post(path + "/found", headers=headers, json=self.found(0, "214"))
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["error"]["code"], "UNVERIFIED_EXTENSION_CAPTURE")
+        self.assertEqual(self.jobs.jobs[ticket["id"]]["targets"][0]["state"], "pending")
+        self.assertFalse(self.storage.names)
+        self.assertEqual((await self.client.post(path + "/found", headers=headers, json=self.found(0, "213"))).status_code, 200)
+
+    async def test_found_after_finish_or_twice_is_409(self):
+        path, headers, _ = self.issue_pair()
+        await self.client.post(path + "/start", headers=headers)
+        self.assertEqual((await self.client.post(path + "/found", headers=headers, json=self.found(0, "213"))).status_code, 200)
+        self.assertEqual((await self.client.post(path + "/found", headers=headers, json=self.found(0, "213"))).status_code, 409)
+        for index in (-1, 2, "1", None):
+            body = self.found(1, "214")
+            body["target_index"] = index
+            self.assertEqual((await self.client.post(path + "/found", headers=headers, json=body)).status_code, 422)
+        finish = await self.client.post(path + "/finish", headers=headers, json={"status": "not_found", "attempts": []})
+        self.assertEqual(finish.status_code, 200)
+        self.assertEqual((await self.client.post(path + "/found", headers=headers, json=self.found(1, "214"))).status_code, 409)
+        self.assertEqual(len(self.storage.names), 1)
+
+    async def test_finish_settles_pending_targets(self):
+        path, headers, ticket = self.issue_pair()
+        await self.client.post(path + "/start", headers=headers)
+        await self.client.post(path + "/found", headers=headers, json=self.found(0, "213"))
+        finish = await self.client.post(path + "/finish", headers=headers, json={"status": "not_found", "attempts": []})
+        self.assertEqual(finish.status_code, 200)
+        status = (await self.client.get(path, headers=headers)).json()
+        self.assertEqual(status["state"], "completed")
+        self.assertEqual(status["results"][0]["status"], "found")
+        self.assertEqual(status["results"][1]["status"], "not_found")
+        self.assertEqual(status["results"][1]["slot_id"], "214")
+        self.assertEqual(status["result"]["status"], "found")
+        job = self.jobs.jobs[ticket["id"]]
+        self.assertEqual(self.jobs.target_result(job, 1)["status"], "not_found")
+        self.assertEqual([target["state"] for target in job["targets"]], ["found", "failed"])
+        self.assertTrue(job["targets"][0]["object_name"])
+        self.assertEqual(job["object_name"], job["targets"][0]["object_name"])
+
+    async def test_legacy_found_finish_still_works_single_target(self):
+        await self.start()
+        self.assertEqual((await self.client.post(self.path + "/finish", headers=self.headers, json=self.capture())).json(),
+                         {"saved": True})
+        status = (await self.client.get(self.path, headers=self.headers)).json()
+        self.assertEqual(status["state"], "completed")
+        self.assertEqual(status["result"]["status"], "found")
+        self.assertEqual(status["results"][0]["status"], "found")
+        self.assertTrue(self.jobs.jobs[self.ticket["id"]]["object_name"])
+
+    async def test_start_lists_targets_and_limits(self):
+        path, headers, _ = self.issue_pair()
+        start = (await self.client.post(path + "/start", headers=headers)).json()
+        self.assertEqual(start["targets"], [{"index": 0, "publisher_id": "3", "slot_id": "213"},
+                                            {"index": 1, "publisher_id": "3", "slot_id": "214"}])
+        self.assertEqual(start["capture_extension_seconds"], 45)
+        self.assertEqual(start["ceiling_seconds"], 330)
+        self.assertEqual((start["publisher_id"], start["slot_id"]), ("3", "213"))
+        self.assertEqual(start["url"], self.original["requested_url"])
+        self.assertEqual(start["timeout_seconds"], 180)
+
     def test_bundle_matches_current_detector_and_manifest_is_generic(self):
         root = Path(__file__).resolve().parents[2]
         bundle = (root / "extension/viewsense-capture/inspector.bundle.js").read_text(encoding="utf-8")
