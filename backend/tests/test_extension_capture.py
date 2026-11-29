@@ -248,6 +248,49 @@ class ExtensionCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(job["targets"][0]["object_name"])
         self.assertEqual(job["object_name"], job["targets"][0]["object_name"])
 
+    async def test_finish_waits_for_in_flight_found(self):
+        import asyncio
+        import threading
+        path, headers, ticket = self.issue_pair()
+        await self.client.post(path + "/start", headers=headers)
+        entered, release = threading.Event(), threading.Event()
+        upload = self.storage.upload
+
+        def blocked_upload(*args):
+            entered.set()
+            release.wait(10)
+            return upload(*args)
+        self.storage.upload = blocked_upload
+        found = asyncio.create_task(self.client.post(path + "/found", headers=headers, json=self.found(0, "213")))
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        finish = asyncio.create_task(self.client.post(path + "/finish", headers=headers,
+                                                      json={"status": "not_found", "attempts": []}))
+        await asyncio.sleep(0.1)
+        self.assertFalse(finish.done())
+        late = await self.client.post(path + "/found", headers=headers, json=self.found(1, "214"))
+        self.assertEqual(late.status_code, 409)
+        release.set()
+        self.assertEqual((await found).status_code, 200)
+        self.assertEqual((await finish).status_code, 200)
+        job = self.jobs.jobs[ticket["id"]]
+        self.assertEqual(job["state"], "completed")
+        self.assertEqual([target["state"] for target in job["targets"]], ["found", "failed"])
+        self.assertEqual(job["targets"][0]["object_name"], self.storage.names[0])
+        self.assertEqual(job["targets"][1]["result"]["status"], "not_found")
+        self.assertEqual(len(self.storage.names), 1)
+
+    async def test_finish_still_409_when_store_outlasts_wait(self):
+        path, headers, ticket = self.issue_pair()
+        await self.client.post(path + "/start", headers=headers)
+        self.jobs.store_wait_seconds = 0.05
+        self.jobs.jobs[ticket["id"]]["targets"][0]["busy"] = True
+        finish = await self.client.post(path + "/finish", headers=headers, json={"status": "not_found", "attempts": []})
+        self.assertEqual(finish.status_code, 409)
+        job = self.jobs.jobs[ticket["id"]]
+        self.assertEqual(job["state"], "running")
+        self.assertFalse(job["busy"])
+
     async def test_legacy_found_finish_still_works_single_target(self):
         await self.start()
         self.assertEqual((await self.client.post(self.path + "/finish", headers=self.headers, json=self.capture())).json(),

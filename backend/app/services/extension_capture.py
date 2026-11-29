@@ -54,6 +54,8 @@ def png_dimensions(data):
 
 
 class ExtensionCaptures:
+    store_wait_seconds = 120
+
     def __init__(self, settings, storage):
         self.settings = settings
         self.storage = storage
@@ -218,10 +220,17 @@ class ExtensionCaptures:
         @app.post("/api/extension-searches/{identifier}/finish")
         async def finish(identifier: str, request: Request):
             job = self.authorize(identifier, request)
-            if job["state"] != "running" or job["busy"] or any(target["busy"] for target in job["targets"]):
+            if job["state"] != "running" or job["busy"]:
                 raise ApiError(409, "EXTENSION_JOB_USED", "This extension search is not accepting another result.")
+            # Marking the job busy first makes any later /found return 409; then wait (bounded)
+            # for saves already in flight, so a capture the extension stopped waiting for is kept.
             job["busy"] = True
             try:
+                deadline = time.monotonic() + self.store_wait_seconds
+                while any(target["busy"] for target in job["targets"]):
+                    if time.monotonic() >= deadline:
+                        raise ApiError(409, "EXTENSION_JOB_USED", "A placement capture is still being saved.")
+                    await asyncio.sleep(0.05)
                 body = await self.body(request)
                 return await self.close(job, body)
             finally:
