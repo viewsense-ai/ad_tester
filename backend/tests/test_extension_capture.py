@@ -86,6 +86,28 @@ class ExtensionCaptureTests(unittest.IsolatedAsyncioTestCase):
         await self.start()
         self.assertEqual((await self.client.post(self.path + "/start", headers=self.headers)).status_code, 409)
 
+    async def test_cap_counts_only_live_searches(self):
+        import time
+        from app.errors import ApiError
+        from app.schemas import AdScreenshotRequest
+        request = AdScreenshotRequest(url="https://93.184.216.34/", publisher_id="5", slot_id="34")
+        issued = [self.jobs.issue(request)["id"] for _ in range(32 - self.jobs.live_jobs())]
+        with self.assertRaises(ApiError) as caught:
+            self.jobs.issue(request)
+        self.assertEqual(caught.exception.status, 429)
+        for index, identifier in enumerate(issued):
+            job = self.jobs.jobs[identifier]
+            job["targets"][0]["result"] = {"status": "found"}
+            if index % 2:
+                job["state"] = "completed"
+            else:
+                job["deadline"] = time.monotonic() - 1
+        self.assertGreaterEqual(len(self.jobs.jobs), 32)
+        response = await self.client.post("/api/extension-searches", json={
+            "url": "https://93.184.216.34/", "publisher_id": "5", "slot_id": "34"})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(all(identifier in self.jobs.jobs for identifier in issued))
+
     async def test_direct_extension_search_needs_no_previous_browser_failure(self):
         response = await self.client.post("/api/extension-searches", json={
             "url": "https://93.184.216.34/", "publisher_id": "5", "slot_id": "34"})

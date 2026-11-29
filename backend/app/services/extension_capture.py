@@ -73,10 +73,15 @@ class ExtensionCaptures:
             result["extension_unavailable_reason"] = "Extension search is unavailable while the publisher's host restriction stop applies."
             return
         self.prune()
-        if len(self.jobs) >= 32:
+        if self.live_jobs() >= 32:
             return
         request = AdScreenshotRequest(url=result["requested_url"], publisher_id=result["publisher_id"], slot_id=result["slot_id"])
         result["extension_retry"] = self.issue(request)
+
+    def live_jobs(self):
+        """Only searches that can still run count toward the cap; retained results do not."""
+        now = time.monotonic()
+        return sum(job["deadline"] > now and job["state"] != "completed" for job in self.jobs.values())
 
     def prune(self):
         now = time.monotonic()
@@ -87,7 +92,7 @@ class ExtensionCaptures:
 
     def issue(self, request):
         self.prune()
-        if len(self.jobs) >= 32:
+        if self.live_jobs() >= 32:
             raise ApiError(429, "CAPACITY_BUSY", "Too many extension searches are pending. Please try again later.")
         if isinstance(request, AdScreenshotRequest):
             request = MultiPlacementRequest.from_single(request)
