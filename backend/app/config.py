@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     minio_bucket: str = "screenshots"
     minio_secure: bool = False
     storage_timeout_seconds: float = Field(default=5, ge=1, le=30)
+    storage_retry_seconds: float = Field(default=20, ge=0, le=60)
     # Keep the previous setting working; BROWSER_CHANNEL takes precedence when set.
     screenshot_browser_channel: Literal["chrome", "chromium"] = "chrome"
     browser_channel: Literal["chrome", "chromium", "default"] | None = None

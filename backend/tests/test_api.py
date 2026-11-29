@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
+import urllib3
+from minio.error import S3Error
 
 from app.config import Settings
 from app.errors import ApiError
@@ -165,6 +167,54 @@ class StorageTests(unittest.TestCase):
                 service.upload("screenshots/test.png", b"png", datetime.now())
         self.assertEqual(result.exception.code, "UPLOAD_FAILED")
         self.assertNotIn("private internal details", result.exception.message)
+
+    @staticmethod
+    def _timeout():
+        return urllib3.exceptions.ReadTimeoutError(None, "/", "timed out")
+
+    @staticmethod
+    def _s3_error(code):
+        return S3Error(None, code, "msg", "/", "req", "host")
+
+    def test_ensure_bucket_rides_out_transient_stall(self):
+        service = StorageService(Settings(_env_file=None))
+        with patch("app.services.storage_service.time.sleep"), \
+                patch.object(service.client, "bucket_exists", side_effect=[self._timeout(), True]) as exists, \
+                patch.object(service.client, "get_bucket_policy", side_effect=self._s3_error("NoSuchBucketPolicy")):
+            service.ensure_bucket()
+        self.assertEqual(exists.call_count, 2)
+
+    def test_ensure_bucket_gives_up_after_retry_window(self):
+        service = StorageService(Settings(_env_file=None, storage_retry_seconds=3))
+        clock = iter(range(0, 1000))
+        with patch("app.services.storage_service.time.sleep"), \
+                patch("app.services.storage_service.time.monotonic", side_effect=lambda: next(clock)), \
+                patch.object(service.client, "bucket_exists", side_effect=self._timeout()) as exists:
+            with self.assertRaises(ApiError) as result:
+                service.ensure_bucket()
+        self.assertEqual(result.exception.code, "STORAGE_UNAVAILABLE")
+        self.assertLessEqual(exists.call_count, 4)
+        self.assertGreaterEqual(exists.call_count, 2)
+
+    def test_public_policy_is_not_retried(self):
+        service = StorageService(Settings(_env_file=None))
+        with patch("app.services.storage_service.time.sleep") as sleep, \
+                patch.object(service.client, "bucket_exists", return_value=True), \
+                patch.object(service.client, "get_bucket_policy", return_value="{}") as policy:
+            with self.assertRaises(ApiError) as result:
+                service.ensure_bucket()
+        self.assertEqual(result.exception.message, "The screenshot bucket must have no public policy.")
+        policy.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_upload_rides_out_transient_stall(self):
+        service = StorageService(Settings(_env_file=None))
+        with patch("app.services.storage_service.time.sleep"), \
+                patch.object(service.client, "put_object", side_effect=[self._timeout(), None]) as put, \
+                patch.object(service.client, "presigned_get_object", return_value="http://localhost/x"):
+            preview, download = service.upload("screenshots/test.png", b"png", datetime.now())
+        self.assertEqual(put.call_count, 2)
+        self.assertEqual((preview, download), ("http://localhost/x", "http://localhost/x"))
 
 
 class AdApiTests(ApiTestSetup):

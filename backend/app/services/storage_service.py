@@ -1,11 +1,15 @@
+import time
 from datetime import timedelta
 from io import BytesIO
 
 import urllib3
 from minio import Minio
-from minio.error import S3Error
+from minio.error import S3Error, ServerError
 
 from app.errors import ApiError
+
+
+TRANSIENT_ERRORS = (urllib3.exceptions.HTTPError, OSError, ServerError)
 
 
 class StorageService:
@@ -23,8 +27,18 @@ class StorageService:
             ),
         )
 
+    def _retry(self, operation):
+        started = time.monotonic()
+        while True:
+            try:
+                return operation()
+            except TRANSIENT_ERRORS:
+                if time.monotonic() - started + 1 > self.settings.storage_retry_seconds:
+                    raise
+                time.sleep(1)
+
     def ensure_bucket(self):
-        try:
+        def check():
             if not self.client.bucket_exists(self.settings.minio_bucket):
                 try:
                     self.client.make_bucket(self.settings.minio_bucket)
@@ -39,6 +53,9 @@ class StorageService:
                     raise
             else:
                 raise ApiError(503, "STORAGE_UNAVAILABLE", "The screenshot bucket must have no public policy.")
+
+        try:
+            self._retry(check)
         except ApiError:
             raise
         except Exception:
@@ -66,14 +83,14 @@ class StorageService:
 
     def upload_media(self, object_name, image, captured_at, content_type):
         try:
-            self.client.put_object(
+            self._retry(lambda: self.client.put_object(
                 self.settings.minio_bucket,
                 object_name,
                 BytesIO(image),
                 len(image),
                 content_type=content_type,
                 metadata={"captured-at": captured_at.isoformat()},
-            )
+            ))
             expiry = timedelta(seconds=self.settings.screenshot_url_expiry_seconds)
             filename = "website-" + object_name.rsplit("/", 1)[-1]
             preview = self.client.presigned_get_object(
