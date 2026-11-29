@@ -339,8 +339,9 @@ function verificationReason(job, frames, ids = job.ids) {
 // advance the page scan. `cursor` is the scan position the visit loop keeps:
 // captures and candidate scrolls can move the page, so the page scan resumes
 // from the cursor and lower lazy-loaded slots are not skipped. With several
-// pairs owning identity candidates, `step` rotates among them so one placement
-// that never verifies cannot hold the page for the others.
+// pairs owning identity candidates, `step` rotates among them. The candidate
+// branch returns {scrolled: ids} so the visit loop can stop offering a pair
+// whose candidate was scrolled to repeatedly without verifying.
 async function scrollTarget(job, frames, pairs = [job.ids], {cursor = null, step = 0} = {}) {
   const owned = [];
   for (const ids of pairs) {
@@ -361,7 +362,7 @@ async function scrollTarget(job, frames, pairs = [job.ids], {cursor = null, step
         func: child => window.__viewSenseExtension.scrollFrame(child), args: [current.frame_id]});
       current = parent;
     }
-    return;
+    return {scrolled: ids};
   }
   const root = frames.get(0) || (job.mainDocument && {document_id: job.mainDocument.documentId});
   if (!root) throw new Error("The publisher document could not be inspected.");
@@ -493,6 +494,7 @@ async function visit(job, url, stage) {
       func: () => window.__viewSenseExtension.links()});
     discoveredLinks = links?.result || [];
     const retries = new Map();
+    const scrolls = new Map();
     let cursor = null;
     for (let step = 0; step <= job.settings.max_scrolls && !expired(job); step++) {
       if (!frames.has(0)) {
@@ -523,7 +525,14 @@ async function visit(job, url, stage) {
           continue;
         }
         try {
-          await api(job, "/found", {...screenshot, page_type: stage, target_index: pair.index, attempts: job.attempts});
+          // The stored result's attempts must show this page as the capturing one.
+          // A real copy: later pairs on this page must not change what this body reports.
+          const targets = Object.fromEntries(Object.entries(attempt.targets).map(([key, value]) => [key, {...value}]));
+          targets[pairKey(pair)] = {outcome: "found", reason: FOUND_REASON};
+          const snapshot = {...attempt, targets, duration_ms: Date.now() - started};
+          summarize(snapshot);
+          const attempts = job.attempts.map(item => item === attempt ? snapshot : item);
+          await api(job, "/found", {...screenshot, page_type: stage, target_index: pair.index, attempts});
           job.pending.delete(pair.index);
           Object.assign(entry, {outcome: "found", reason: FOUND_REASON});
           // Capture time is returned to the search, bounded per capture and by the ceiling.
@@ -543,7 +552,11 @@ async function visit(job, url, stage) {
       if (!open().length) break;
       if (retry || handled) frames = await collect(job);
       if (retry) continue;
-      const moved = await scrollTarget(job, frames, open(), {cursor, step});
+      // A candidate scrolled to twice without verifying no longer pins the scroll on
+      // this page (it can still verify later during the scan); the page scan continues.
+      const scrollable = open().filter(pair => (scrolls.get(pair.index) || 0) < 2);
+      const moved = await scrollTarget(job, frames, scrollable, {cursor, step});
+      if (moved?.scrolled) scrolls.set(moved.scrolled.index, (scrolls.get(moved.scrolled.index) || 0) + 1);
       const after = moved?.[0]?.result?.after;
       if (Number.isFinite(after)) cursor = after;
       await delay(700);

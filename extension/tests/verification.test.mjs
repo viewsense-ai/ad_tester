@@ -536,3 +536,61 @@ test("page scroll rotates among pending identities and resumes from the scan cur
   assert.equal(scripts[0].args[0], 600);
   assert.equal(moved[0].result.after, 900);
 });
+
+test("the /found body reports the capturing page as found", async () => {
+  const {context, calls} = multiVisit();
+  await vm.runInContext("visit(job, 'https://publisher.example/', 'home')", context);
+  const [first, second] = calls.filter(call => call.path === "/found");
+  const page = first.body.attempts.at(-1);
+  assert.equal(page.outcome, "found");
+  assert.equal(page.targets["3/213"].outcome, "found");
+  assert.equal(page.targets["3/213"].reason, "Exact placement verified and captured by the extension.");
+  assert.equal(page.targets["3/214"].outcome, "not_found");
+  assert.ok(page.duration_ms > 0);
+  assert.equal(second.body.attempts.at(-1).reason, "Captured 2 of 2 placements searched on this page.");
+});
+
+test("a slot that never verifies stops pinning the scroll so a lower slot is found", async () => {
+  const {context, chrome, job, child, A, B, candidate} = twoPairs();
+  job.settings = {max_scrolls: 5};
+  job.attempts = [];
+  const recordA = job.requests.get("request");
+  const recordB = {completed: true, visit_id: "visit", frame_id: 7, document_id: "current", status: 200,
+    url: "https://delivery.viewsense.ai/api/v1/request/?pub_id=3&slotid=214"};
+  chrome.tabs.update = async () => {
+    job.requests.set("request", recordA);
+    job.ready = true;
+    job.mainDocument = {url: "https://publisher.example/", documentId: "root"};
+  };
+  let pageScrolls = 0;
+  const candidateScrolls = [];
+  chrome.scripting = {executeScript: async options => {
+    const source = String(options.func);
+    if (source.includes("scrollBy")) {
+      // B's slot lazy-loads only once the page itself has been scrolled.
+      pageScrolls++;
+      job.requests.set("request-b", recordB);
+      return [{result: {before: 0, after: 700}}];
+    }
+    if (source.includes(".scroll(")) candidateScrolls.push(options.args[0].slotId);
+    return [{result: []}];
+  }};
+  const stuck = candidate(A, {media: false});
+  context.pageAOnly = [stuck];
+  context.pageBoth = [stuck, candidate(B)];
+  context.child = child;
+  context.calls = [];
+  context.scrolled = () => pageScrolls > 0;
+  vm.runInContext(`
+    api = async (job, path, body) => { calls.push({path, body}); return path === '/access' ? {allowed: true} : {saved: true}; };
+    collect = async () => { child.candidates = scrolled() ? pageBoth : pageAOnly; return frames; };
+    capture = async (job, found, ids) => ({image: 'fixture', evidence: {publisher_id: ids.publisherId, slot_id: ids.slotId}});
+  `, context);
+  await vm.runInContext("visit(job, 'https://publisher.example/', 'home')", context);
+  assert.deepEqual([...candidateScrolls], ["213", "213"]);
+  assert.ok(pageScrolls >= 1);
+  const found = context.calls.filter(call => call.path === "/found");
+  assert.deepEqual(found.map(call => call.body.target_index), [1]);
+  assert.ok(job.pending.has(0));
+  assert.equal(job.pending.has(1), false);
+});
