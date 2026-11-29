@@ -166,18 +166,30 @@ class SpreadsheetCaptures:
                     self.finish(item, result, name)
                 else:
                     pairs = list(dict.fromkeys((row["publisher_id"], row["slot_id"]) for row in group))
-                    outcomes = await self.capture_many(MultiPlacementRequest(
-                        url=item["url"], targets=[PlacementTarget(publisher_id=p, slot_id=s) for p, s in pairs],
-                        capture_screenshot=body.capture_screenshot, capture_recording=body.capture_recording), request)
-                    by_pair = dict(zip(pairs, outcomes))
-                    for row in group:
-                        outcome = by_pair.get((row["publisher_id"], row["slot_id"]))
+
+                    def settle(row, outcome):
                         if outcome is None:
                             row.update(state="failed", message="This placement search returned no result.")
                         elif outcome.get("error") is not None:
                             row.update(state="failed", message=outcome["error"].message)
                         else:
                             self.finish(row, outcome["result"], outcome["objects"])
+
+                    async def found(index, outcome):
+                        # A stored find completes its rows now; the shared search keeps going.
+                        pair = pairs[index] if 0 <= index < len(pairs) else None
+                        for row in group:
+                            if row["state"] == "running" and (row["publisher_id"], row["slot_id"]) == pair:
+                                settle(row, outcome)
+
+                    outcomes = await self.capture_many(MultiPlacementRequest(
+                        url=item["url"], targets=[PlacementTarget(publisher_id=p, slot_id=s) for p, s in pairs],
+                        capture_screenshot=body.capture_screenshot, capture_recording=body.capture_recording), request,
+                        on_found=found)
+                    by_pair = dict(zip(pairs, outcomes))
+                    for row in group:
+                        if row["state"] == "running":
+                            settle(row, by_pair.get((row["publisher_id"], row["slot_id"])))
             except ApiError as error:
                 if error.code == "CAPACITY_BUSY":
                     for row in group:

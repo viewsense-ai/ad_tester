@@ -209,6 +209,50 @@ class SpreadsheetApiTests(unittest.IsolatedAsyncioTestCase):
         batch = (await self.client.get(self.path, headers=self.headers)).json()
         return [item["state"] for item in batch["items"]]
 
+    async def use_live_search(self):
+        """Swap in a service whose shared search publishes pair 0 early, then waits for release."""
+        from tests.test_multi_placement import live_service
+        self.searches, self.release = [], asyncio.Event()
+        await self.client.aclose()
+        self.app = create_app(self.settings, AsyncMock(), self.storage, live_service(self.searches, self.release),
+                              SimpleNamespace(extract=AsyncMock(return_value=self.placements)))
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://test")
+        await self.reload(list(self.placements))
+
+    async def wait_until(self, condition):
+        async def poll():
+            while not condition(await self.client.get(self.path, headers=self.headers)):
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(poll(), 5)
+
+    async def test_row_completes_before_group_finishes(self):
+        await self.use_live_search()
+        running = asyncio.create_task(self.run_item(0))
+        await self.wait_until(lambda response: response.json()["items"][0]["state"] == "completed")
+        items = (await self.client.get(self.path, headers=self.headers)).json()["items"]
+        self.assertTrue(self.searches[0].found.is_set())
+        self.assertFalse(running.done())
+        self.assertEqual(items[0]["state"], "completed")
+        self.assertTrue(items[0]["result"]["screenshot"])
+        self.assertEqual([item["state"] for item in items[1:]], ["running"] * 3)
+        self.release.set()
+        response = await asyncio.wait_for(running, 5)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(await self.states(), ["completed"] * 4)
+        self.assertEqual(len(self.storage.images), 4)
+
+    async def test_live_find_completes_duplicate_rows(self):
+        await self.reload([self.placements[0], dict(self.placements[0], source="Ads!C9"), self.placements[1]])
+        await self.use_live_search()
+        running = asyncio.create_task(self.run_item(0))
+        await self.wait_until(lambda response: response.json()["items"][0]["state"] == "completed")
+        self.assertEqual(await self.states(), ["completed", "completed", "running"])
+        self.release.set()
+        await asyncio.wait_for(running, 5)
+        self.assertEqual(await self.states(), ["completed"] * 3)
+        for index in (0, 1):
+            self.assertEqual((await self.client.get(self.path + f"/items/{index}/image", headers=self.headers)).content, png())
+
     async def test_two_websites_two_searches(self):
         other = {**self.placements[3], "url": "https://93.184.216.35/"}
         await self.reload(self.placements[:3] + [other])

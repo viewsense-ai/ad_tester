@@ -41,6 +41,13 @@ async def run_until_disconnect(request, operation):
             task.cancel()
         task.add_done_callback(observe_cleanup)
 
+
+async def settle(tasks):
+    """Wait for every task in the (live) set, including ones added while waiting."""
+    while any(not task.done() for task in tasks):
+        await asyncio.gather(*list(tasks), return_exceptions=True)
+
+
 def create_app(settings=None, capture_service=None, storage_service=None, ad_search_service=None, workbook_extractor=None):
     settings = settings or Settings()
     capture_service = capture_service or ScreenshotService(settings)
@@ -190,18 +197,50 @@ def create_app(settings=None, capture_service=None, storage_service=None, ad_sea
         finally:
             active_captures -= 1
 
-    async def capture_placements(body, request):
+    async def capture_placements(body, request, on_found=None):
         """One website search for several targets. Returns one {"result", "objects", "error"}
-        per target in request order; a storage failure affects only its own target."""
+        per target in request order; a storage failure affects only its own target.
+        With a shared search, each target is stored the moment it is found and reported to
+        `on_found(index, outcome)`; it is not stored again at the end."""
         nonlocal active_captures
         if active_captures >= settings.max_concurrent_captures:
             raise ApiError(429, "CAPACITY_BUSY", "A capture or search is already running. Please retry shortly.")
         active_captures += 1
+        stored = {}
+        pending = set()
+        search = None
         try:
             await validate_public_url(body.url.strip())
             await asyncio.to_thread(storage_service.ensure_bucket)
             create = getattr(ad_search_service, "create", None)
             search = create(body) if create else None
+
+            async def store_one(index, result, image):
+                objects = {}
+                error = None
+                try:
+                    result = await store_ad_result(result, image, body, objects)
+                except ApiError as caught:
+                    error = caught
+                except Exception as caught:
+                    # Left unrecorded: the end-of-search pass stores this target as before.
+                    logger.warning("Live placement storage failed: %s", type(caught).__name__)
+                    return
+                stored[index] = outcome = {"result": result, "objects": objects, "error": error}
+                if on_found is not None:
+                    try:
+                        await on_found(index, outcome)
+                    except Exception as caught:
+                        logger.warning("Live placement callback failed: %s", type(caught).__name__)
+
+            def found_now(index, result, image):
+                # Called synchronously inside the search: schedule storage, never block it.
+                task = asyncio.create_task(store_one(index, result, image))
+                pending.add(task)
+                task.add_done_callback(pending.discard)
+
+            if search is not None:
+                search.on_found = found_now
             operation = search.run() if search else ad_search_service.search_many(body)
             disconnected = None
             try:
@@ -212,8 +251,14 @@ def create_app(settings=None, capture_service=None, storage_service=None, ad_sea
                     raise
                 disconnected = error
                 found = search.outcomes()
+            if search is not None:
+                search.on_found = None  # A search still unwinding must not start stores after this.
+            await settle(pending)
             outcomes = []
-            for result, image in found:
+            for index, (result, image) in enumerate(found):
+                if index in stored:
+                    outcomes.append(stored[index])
+                    continue
                 objects = {}
                 error = None
                 if disconnected and result.get("status") != "found":
@@ -226,7 +271,13 @@ def create_app(settings=None, capture_service=None, storage_service=None, ad_sea
                 outcomes.append({"result": result, "objects": objects, "error": error})
             return outcomes
         finally:
-            active_captures -= 1
+            # On every exit path, let live stores finish so saved captures are recorded.
+            if search is not None:
+                search.on_found = None
+            try:
+                await settle(pending)
+            finally:
+                active_captures -= 1
 
     app.state.capture_placements = capture_placements
     spreadsheet_captures = SpreadsheetCaptures(
