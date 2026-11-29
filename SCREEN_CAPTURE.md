@@ -158,7 +158,8 @@ Backend settings (`backend/app/config.py`, loaded from `backend/.env`; env var =
 |---|---|---|---|
 | `CORS_ORIGINS` | `http://localhost:3000` | list | Allowed origins (`main.py:63-68`) |
 | `MINIO_ENDPOINT` / `MINIO_BUCKET` / `MINIO_SECURE` | `localhost:9000` / `screenshots` / `false` | | Storage target |
-| `STORAGE_TIMEOUT_SECONDS` | 5 | 1–30 | Per MinIO call |
+| `STORAGE_TIMEOUT_SECONDS` | 5 | 1–30 | Per MinIO call attempt |
+| `STORAGE_RETRY_SECONDS` | 20 | 0–60 | Retry window for bucket checks and uploads on timeouts, connection errors and MinIO 5xx |
 | `BROWSER_CHANNEL` (or legacy `SCREENSHOT_BROWSER_CHANNEL`) | `chrome` | chrome / chromium / default | Playwright channel (`config.py:24-31`) |
 | `BROWSER_HEADLESS` | true | | |
 | `BROWSER_DIAGNOSTICS` | false | | Extra browser fingerprint logging |
@@ -728,7 +729,7 @@ sequenceDiagram
 
 </details>
 
-- Client: `Minio(endpoint, …, region="us-east-1")` with urllib3 total timeout `STORAGE_TIMEOUT_SECONDS`, no retries (`storage_service.py:11-24`).
+- Client: `Minio(endpoint, …, region="us-east-1")` with urllib3 total timeout `STORAGE_TIMEOUT_SECONDS` per attempt. `ensure_bucket` and the upload's `put_object` retry timeouts, connection errors and MinIO 5xx replies every 1 s within `STORAGE_RETRY_SECONDS` (default 20 s), so a brief MinIO stall does not fail a capture. Other errors, such as a public bucket policy, fail at once (`storage_service.py`, `_retry`).
 - The bucket must be **private**: if any policy exists the service refuses (`:35-41`).
 - Object key: `screenshots/{YYYY/MM/DD}/{uuid4}.png|.mp4` (`main.py:152`, `extension_capture.py:313`).
 - Presigned **preview** (`inline`) and **download** (`attachment; filename="website-<uuid>.<ext>"`) URLs expire after `SCREENSHOT_URL_EXPIRY_SECONDS` (`storage_service.py:77-92`).

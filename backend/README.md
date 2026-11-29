@@ -307,7 +307,8 @@ Backend reads `backend/.env` independently of the working directory:
 | MINIO_ENDPOINT | localhost:9000, without scheme |
 | MINIO_ACCESS_KEY / MINIO_SECRET_KEY | Match root MinIO credentials |
 | MINIO_BUCKET / MINIO_SECURE | screenshots / false for local HTTP |
-| STORAGE_TIMEOUT_SECONDS | 5 per SDK HTTP operation, no retries |
+| STORAGE_TIMEOUT_SECONDS | 5 per SDK HTTP attempt |
+| STORAGE_RETRY_SECONDS | 20; bucket checks and uploads retry timeouts, connection errors and MinIO 5xx replies every 1 s within this window (0 disables) |
 | SCREENSHOT_BROWSER_CHANNEL | chrome; chromium selects Playwright-managed Chromium |
 | SCREENSHOT_TIMEOUT_SECONDS | 45, plain screenshot browser deadline |
 | SCREENSHOT_RENDER_DELAY_MS | 2000 before page inspection |
