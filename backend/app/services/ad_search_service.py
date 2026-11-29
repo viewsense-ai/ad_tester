@@ -41,6 +41,7 @@ class AdSearchService:
 
 
 FOUND_REASON = "Exact placement, successful ViewSense request, and visible loaded creative verified."
+FOUND_CALLBACK_WARNING = "This capture could not be published immediately; it will be saved when the search ends."
 NO_MATCH_REASON = "No exact target placement was observed within this page's inspection limits."
 TARGET_BLOCKED_REASON = "The target ad resource is blocked; publisher document access remains separate."
 # Page-level outcome when no target was found: the first of these any target reported.
@@ -64,6 +65,8 @@ class SearchTarget:
         self.found = False
         self.incomplete = False
         self.image = None
+        # Target-specific warnings; results() appends them after the shared search warnings.
+        self.own_warnings = []
         self.result = {
             "browser_mode": "playwright",
             "status": "not_found", "requested_url": requested_url, "homepage_url": None,
@@ -99,6 +102,8 @@ class PlacementSearch:
         # /api/ad-screenshots behaviour is unchanged: per-target failure isolation and capture
         # time extensions apply only when several targets share one search.
         self.single = len(self.targets) == 1
+        # Called once per target as (index, result, image) the moment it verifies; set after create().
+        self.on_found = None
         self.homepage = homepage_url(request.url.strip())
         self.started = time.monotonic()
         self.deadline = self.started + min(settings.ad_search_timeout_seconds, SEARCH_CEILING_SECONDS)
@@ -322,11 +327,32 @@ class PlacementSearch:
         """One (result, image) per target in request order; shared facts copied into each."""
         output = []
         for target in self.targets:
-            for key in SHARED_RESULT_KEYS:
-                if key in self.result:
-                    target.result[key] = copy.deepcopy(self.result[key])
+            self.apply_shared(target.result, target)
             output.append((target.result, target.image if target.found else None))
         return output
+
+    def apply_shared(self, result, target):
+        for key in SHARED_RESULT_KEYS:
+            if key in self.result:
+                result[key] = copy.deepcopy(self.result[key])
+        for message in target.own_warnings:
+            if message not in result["warnings"]:
+                result["warnings"].append(message)
+
+    def found_outcome(self, target):
+        """A finished, independent copy of one found target's (result, image), safe to publish mid-search."""
+        result = copy.deepcopy(self.finish_target(target))
+        self.apply_shared(result, target)
+        return result, target.image
+
+    def notify_found(self, target):
+        if not self.on_found:
+            return
+        try:
+            self.on_found(self.targets.index(target), *self.found_outcome(target))
+        except Exception as error:
+            self.log("found_callback_failed", target=target.key, error_type=type(error).__name__)
+            target.own_warnings.append(FOUND_CALLBACK_WARNING)
 
     def outcomes(self):
         """Current (result, image) per target in request order; safe to call mid-search.
@@ -985,6 +1011,7 @@ class PlacementSearch:
                 self.record_target(attempt, target, "found", FOUND_REASON)
                 self.settle_page_outcome(attempt)
                 self.log("target_found", opened, target=target.key, remaining_targets=len(self.pending_targets()))
+                self.notify_found(target)
                 return True
         finally:
             for candidate in candidates:

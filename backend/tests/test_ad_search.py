@@ -415,6 +415,59 @@ TARGETS = [("24", "167"), ("24", "168")]
 
 
 class MultiPlacementFixtureTests(SearchFixture):
+    def run_with_callback(self, callback):
+        self.settings.ad_search_timeout_seconds = 40
+        self.loader = MULTI_LOADER
+        test = self
+        links = '<article><h2><a href="/a1">সংবাদ headline 1</a></h2></article>'
+        self.pages["/"] = multi_document([("24", "167", IMAGE)], links=links)
+        self.pages["/a1"] = multi_document([("24", "168", IMAGE)], metadata=ARTICLE_META)
+
+        async def install(navigator):
+            await navigator.page.route("**/*", test.fixture_route)
+
+        async def run():
+            request = MultiPlacementRequest(url=HOST + "/", targets=[
+                PlacementTarget(publisher_id=p, slot_id=s) for p, s in TARGETS])
+            search = AdSearchService(self.settings, self.manager, self.assistant).create(request)
+            search.on_found = callback(search)
+            with patch("app.services.ad_search_service.validate_public_url", AsyncMock()),                  patch("app.services.safe_navigation.validate_public_url", AsyncMock()),                  patch("app.services.safe_navigation.SafeNavigator.install", install):
+                return await search.run()
+
+        return self.runner.run(run())
+
+    def test_on_found_fires_before_search_ends(self):
+        records = []
+        self.run_with_callback(lambda search: lambda index, result, image: records.append(
+            (index, result["status"], len(search.pending_targets()))))
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0], (0, "found", 1))
+        self.assertEqual(records[1][:2], (1, "found"))
+
+    def test_on_found_error_does_not_stop_search(self):
+        calls = []
+
+        def callback(search):
+            def fail_first(index, result, image):
+                calls.append(index)
+                if len(calls) == 1:
+                    raise RuntimeError("boom")
+            return fail_first
+
+        results = self.run_with_callback(callback)
+        self.assertEqual([r["status"] for r, _ in results], ["found", "found"])
+        self.assertIn("This capture could not be published immediately; it will be saved when the search ends.",
+                      results[0][0]["warnings"])
+        self.assertNotIn("could not be published immediately", " ".join(results[1][0]["warnings"]))
+
+    def test_single_target_has_no_callback_effect(self):
+        self.pages["/"] = document(IMAGE)
+        result, image = self.run_search()
+        self.assertEqual(result["status"], "found")
+        self.assertIsInstance(image, bytes)
+        request = MultiPlacementRequest(url=HOST + "/", targets=[PlacementTarget(publisher_id="24", slot_id="167")])
+        self.assertIsNone(AdSearchService(self.settings, self.manager, self.assistant).create(request).on_found)
+
     def test_two_targets_on_homepage_one_visit(self):
         self.pages["/"] = multi_document([("24", "167", IMAGE), ("24", "168", IMAGE)])
         results = self.search_many_run(TARGETS)
