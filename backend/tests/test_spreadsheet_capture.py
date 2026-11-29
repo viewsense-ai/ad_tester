@@ -241,6 +241,32 @@ class SpreadsheetApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.states(), ["completed"] * 4)
         self.assertEqual(len(self.storage.images), 4)
 
+    async def test_live_storage_failure_fails_only_its_row(self):
+        calls = []
+
+        def upload(name, image, captured_at):
+            calls.append(name)
+            if len(calls) == 1:
+                raise ApiError(503, "UPLOAD_FAILED", "Screenshot upload failed.")
+            self.storage.images[name] = image
+            return "http://localhost:9000/preview", "http://localhost:9000/download"
+
+        self.storage.upload = upload
+        await self.use_live_search()
+        running = asyncio.create_task(self.run_item(0))
+        await self.wait_until(lambda response: response.json()["items"][0]["state"] == "failed")
+        items = (await self.client.get(self.path, headers=self.headers)).json()["items"]
+        self.assertFalse(running.done())
+        self.assertEqual(items[0]["message"], "Screenshot upload failed.")
+        self.assertEqual([item["state"] for item in items[1:]], ["running"] * 3)
+        self.release.set()
+        response = await asyncio.wait_for(running, 5)
+        self.assertEqual(response.status_code, 200)
+        items = response.json()["batch"]["items"]
+        self.assertEqual([item["state"] for item in items], ["failed", "completed", "completed", "completed"])
+        self.assertEqual(items[0]["message"], "Screenshot upload failed.")
+        self.assertEqual(len(calls), 4)
+
     async def test_live_find_completes_duplicate_rows(self):
         await self.reload([self.placements[0], dict(self.placements[0], source="Ads!C9"), self.placements[1]])
         await self.use_live_search()
