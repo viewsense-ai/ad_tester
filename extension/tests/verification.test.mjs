@@ -377,3 +377,162 @@ test("failed verification reports the distinct gate without accepting unverified
   record.visit_id = "previous-homepage";
   assert.match(reason(), /No completed successful/);
 });
+
+function twoPairs() {
+  const env = environment();
+  const {context, job, child} = env;
+  const A = {index: 0, publisherId: "3", slotId: "213"};
+  const B = {index: 1, publisherId: "3", slotId: "214"};
+  job.targets = [A, B];
+  job.pending = new Set([0, 1]);
+  const candidate = (ids, overrides = {}) => ({ids: {publisherId: ids.publisherId, slotId: ids.slotId}, index: 0,
+    method: "viewsense_v5_slot_registry", children: [], state: {identity: true, visible: true, media: true,
+      obstructed: false, signature: "stable-" + ids.slotId, box: {x: 10, y: 10, width: 100, height: 80}, ...overrides}});
+  child.candidates = [candidate(A), candidate(B)];
+  context.A = A; context.B = B;
+  return {...env, A, B, candidate};
+}
+
+test("per-pair target ignores the other pair's request", () => {
+  const {context, child} = twoPairs();
+  const a = vm.runInContext("target(job, frames, A)", context);
+  assert.equal(a.candidate, child.candidates[0]);
+  assert.equal(a.ids.slotId, "213");
+  assert.equal(vm.runInContext("target(job, frames, B)", context), null);
+  assert.equal(vm.runInContext("matchingNetwork(job, frames.get(7), B)", context), undefined);
+  // An unpaired call keeps using job.ids (target 0).
+  assert.ok(vm.runInContext("target(job, frames)", context));
+});
+
+function multiVisit(foundFailures = 0) {
+  const env = twoPairs();
+  const {context, chrome, job, child, A, B, candidate} = env;
+  job.settings = {max_scrolls: 2};
+  job.attempts = [];
+  const recordA = job.requests.get("request");
+  const recordB = {completed: true, visit_id: "visit", frame_id: 7, document_id: "current", status: 200,
+    url: "https://delivery.viewsense.ai/api/v1/request/?pub_id=3&slotid=214"};
+  chrome.tabs.update = async () => {
+    // visit() clears the previous page's records before navigating.
+    job.requests.set("request", recordA);
+    job.requests.set("request-b", recordB);
+    job.ready = true;
+    job.mainDocument = {url: "https://publisher.example/", documentId: "root"};
+  };
+  chrome.scripting = {executeScript: async () => [{result: []}]};
+  const calls = [];
+  context.calls = calls;
+  context.phase = 0;
+  context.failures = foundFailures;
+  // Step 0 shows only pair A verified; after the page scroll only pair B is verified.
+  context.pageA = [candidate(A), candidate(B, {media: false})];
+  context.pageB = [candidate(A, {identity: false}), candidate(B)];
+  context.child = child;
+  vm.runInContext(`
+    api = async (job, path, body) => {
+      calls.push({path, body});
+      if (path === '/access') return {allowed: true};
+      if (path === '/found' && body.target_index === 0 && failures > 0) { failures--; throw new Error('timeout'); }
+      return {saved: true};
+    };
+    collect = async () => { child.candidates = phase === 0 ? pageA : pageB; return frames; };
+    capture = async (job, found, ids) => ({image: 'fixture', final_url: 'https://publisher.example/',
+      evidence: {publisher_id: ids.publisherId, slot_id: ids.slotId}});
+    scrollTarget = async () => { phase = 1; };
+  `, context);
+  return {...env, calls};
+}
+
+test("visit sends /found for pair A and keeps searching for pair B", async () => {
+  const {context, job, calls} = multiVisit();
+  await vm.runInContext("visit(job, 'https://publisher.example/', 'home')", context);
+  const found = calls.filter(call => call.path === "/found");
+  assert.deepEqual(found.map(call => call.body.target_index), [0, 1]);
+  assert.equal(found[0].body.evidence.slot_id, "213");
+  assert.equal(found[1].body.evidence.slot_id, "214");
+  assert.equal(found[0].body.page_type, "home");
+  assert.equal(job.pending.size, 0);
+  assert.equal(job.attempts[0].outcome, "found");
+  assert.equal(job.attempts[0].targets["3/213"].outcome, "found");
+  assert.equal(job.attempts[0].targets["3/214"].outcome, "found");
+  assert.equal(calls.some(call => call.path === "/finish"), false);
+});
+
+test("a failed pair stays pending for later pages", async () => {
+  const {context, job, calls} = multiVisit(1);
+  await vm.runInContext("visit(job, 'https://publisher.example/', 'home')", context);
+  const found = calls.filter(call => call.path === "/found");
+  assert.deepEqual(found.map(call => call.body.target_index), [0, 1]);
+  assert.ok(job.pending.has(0));
+  assert.equal(job.pending.has(1), false);
+  assert.equal(job.attempts[0].targets["3/213"].outcome, "incomplete");
+  assert.equal(job.attempts[0].outcome, "found");
+});
+
+test("an already stored pair is dropped from pending", async () => {
+  const {context, job} = multiVisit();
+  vm.runInContext(`const previous = api; api = async (job, path, body) => {
+    if (path === '/found' && body.target_index === 0) { calls.push({path, body}); const error = new Error('used'); error.code = 'EXTENSION_JOB_USED'; throw error; }
+    return previous(job, path, body);
+  };`, context);
+  await vm.runInContext("visit(job, 'https://publisher.example/', 'home')", context);
+  assert.equal(job.pending.size, 0);
+});
+
+test("ping reports multi_target and version 1.4.0", () => {
+  const {chrome} = environment();
+  const manifest = JSON.parse(fs.readFileSync(path.join(directory, "../viewsense-capture/manifest.json"), "utf8"));
+  chrome.runtime.getManifest = () => manifest;
+  let response;
+  chrome.runtime.onMessage.listener({action: "ping"}, {tab: {id: 1}, url: "http://localhost:3000/sites"}, value => { response = value; });
+  assert.equal(response.version, "1.4.0");
+  assert.equal(response.multi_target, true);
+});
+
+test("the request record cap scales with the number of placements", () => {
+  const {context, chrome, job} = environment();
+  job.targets = [{index: 0}, {index: 1}, {index: 2}];
+  vm.runInContext("activeJob = job", context);
+  job.requests.clear();
+  for (let index = 0; index < 300; index++) {
+    chrome.webRequest.onBeforeRequest.listener({tabId: 1, type: "xmlhttprequest", requestId: String(index),
+      frameId: 7, documentId: "current", url: "https://delivery.viewsense.ai/api/v1/request/?pub_id=3&slotid=213"});
+  }
+  assert.equal(job.requests.size, 240);
+});
+
+test("single-target run stores through /found then closes with /finish", async () => {
+  const {context, chrome, job} = environment();
+  job.attempts = [];
+  chrome.tabs.get = async () => ({windowId: 2, index: 0});
+  chrome.windows.get = async () => ({type: "normal"});
+  chrome.tabs.create = async () => ({id: 1, windowId: 2});
+  const paths = [];
+  context.paths = paths;
+  vm.runInContext(`
+    rules = async () => {};
+    api = async (job, path, body) => { paths.push(path); return path === '/start'
+      ? {publisher_id:'3',slot_id:'213',targets:[{index:0,publisher_id:'3',slot_id:'213'}],homepage_url:'https://publisher.example/',
+         timeout_seconds:180,capture_extension_seconds:45,ceiling_seconds:330} : {}; };
+    visit = async (job) => { job.pending.delete(0); return {links:[]}; };
+  `, context);
+  await vm.runInContext("run(job)", context);
+  assert.deepEqual(paths, ["/start", "/finish"]);
+});
+
+test("page scroll rotates among pending identities and resumes from the scan cursor", async () => {
+  const {context, chrome} = twoPairs();
+  const scripts = [];
+  chrome.scripting = {executeScript: async options => { scripts.push(options); return [{result: {before: 0, after: 900}}]; }};
+  await vm.runInContext("scrollTarget(job, frames, [A, B], {step: 0})", context);
+  assert.equal(scripts[0].args[0].slotId, "213");
+  scripts.length = 0;
+  await vm.runInContext("scrollTarget(job, frames, [A, B], {step: 1})", context);
+  assert.equal(scripts[0].args[0].slotId, "214");
+  assert.equal("index" in scripts[0].args[0], false);
+  scripts.length = 0;
+  const moved = await vm.runInContext("scrollTarget(job, new Map([[0, frames.get(0)]]), [A, B], {cursor: 600, step: 0})", context);
+  assert.equal(scripts.length, 1);
+  assert.equal(scripts[0].args[0], 600);
+  assert.equal(moved[0].result.after, 900);
+});

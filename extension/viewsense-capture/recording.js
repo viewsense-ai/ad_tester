@@ -49,7 +49,7 @@ async function scrollRecording(job, found) {
     while (!complete) {
       await delay(250);
       const tab = await chrome.tabs.get(job.tabId);
-      const checked = target(job, await collect(job));
+      const checked = target(job, await collect(job), found.ids);
       if (changed || !tab.active || generation !== job.generation || expired(job) || !checked ||
           checked.frame.document_id !== found.frame.document_id || checked.frame.frame_id !== found.frame.frame_id ||
           checked.candidate.state.signature !== found.candidate.state.signature) changed = true;
@@ -104,11 +104,11 @@ globalThis.requestRecording = async function(job, found) {
     attached = true;
     stage = "target_verification";
     let observed = await collect(job);
-    let fresh = target(job, observed);
+    let fresh = target(job, observed, found.ids);
     if (!fresh) {
-      await scrollTarget(job, observed);
+      await scrollTarget(job, observed, found.ids ? [found.ids] : undefined);
       observed = await collect(job);
-      fresh = target(job, observed);
+      fresh = target(job, observed, found.ids);
     }
     if (!fresh || fresh.frame.document_id !== found.frame.document_id || fresh.frame.frame_id !== found.frame.frame_id ||
         fresh.candidate.state.signature !== found.candidate.state.signature) throw new Error("The target changed before recording");

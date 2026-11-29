@@ -22,23 +22,46 @@ function inspectScript(options) {
   return bounded(chrome.scripting.executeScript({...options, injectImmediately: true}), 2000);
 }
 
+function plainIds(ids) { return {publisherId: ids.publisherId, slotId: ids.slotId}; }
+function pairKey(ids) { return ids.publisherId + "/" + ids.slotId; }
+function samePair(a, b) { return a.publisherId === b.publisherId && a.slotId === b.slotId; }
+// Candidates read by inspectMany name their pair; untagged candidates (tests, inspect) match any pair.
+function forPair(candidate, ids) { return !candidate.ids || samePair(candidate.ids, ids); }
+
+// Placements still searched for, in /start order. Without /start targets (direct
+// callers and tests) the single legacy pair job.ids is searched.
+function searchPairs(job) {
+  if (!job.targets) return [{index: 0, ...plainIds(job.ids)}];
+  return job.targets.filter(pair => job.pending.has(pair.index));
+}
+
+function safeCode(error) { return /^[A-Z_]{1,60}$/.test(error?.code || "") ? error.code : "CAPTURE_FAILED"; }
+
 async function readFrame(job, frame) {
+  const list = searchPairs(job).map(plainIds);
   try {
     const [injection] = await inspectScript({target: {tabId: job.tabId, documentIds: [frame.documentId]}, world: "MAIN",
-      func: ids => window.__viewSenseExtension.inspect(ids), args: [job.ids]});
-    if (injection?.documentId === frame.documentId && injection.result) return {
-      ...injection.result, frame_id: frame.frameId, document_id: frame.documentId, parent: frame.parentFrameId
-    };
+      func: idsList => window.__viewSenseExtension.inspectMany(idsList), args: [list]});
+    if (injection?.documentId === frame.documentId && injection.result) {
+      const result = {...injection.result, frame_id: frame.frameId, document_id: frame.documentId, parent: frame.parentFrameId};
+      // A candidate whose pair index is not one we asked for is never attributed to any pair.
+      result.candidates = (result.candidates || []).filter(candidate => list[candidate.pair])
+        .map(candidate => ({...candidate, ids: list[candidate.pair]}));
+      return result;
+    }
   } catch { /* This frame provides no evidence when it cannot be inspected. */ }
   return null;
 }
+
+// A screenshot plus recording upload can take longer than an ordinary API call.
+const LONG_PATHS = new Set(["/found", "/finish"]);
 
 async function api(job, path, body) {
   const response = await fetch(API + job.id + path, {
     method: body === undefined ? "GET" : "POST",
     headers: {"Content-Type": "application/json", "Authorization": "Bearer " + job.token},
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(15000)
+    signal: AbortSignal.timeout(LONG_PATHS.has(path) ? 120000 : 15000)
   });
   const result = await response.json();
   if (!response.ok) {
@@ -47,6 +70,18 @@ async function api(job, path, body) {
     throw error;
   }
   return result;
+}
+
+// /finish waits for in-flight /found saves but may still answer 409 when one outlasts
+// that wait; the close is then retried briefly.
+async function finish(job, body) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await api(job, "/finish", body); }
+    catch (error) {
+      if (error.code !== "EXTENSION_JOB_USED" || attempt >= 3) throw error;
+      await delay(2000);
+    }
+  }
 }
 
 function allowedSender(sender) {
@@ -59,7 +94,7 @@ function allowedSender(sender) {
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (!allowedSender(sender)) return false;
   if (message.action === "ping") {
-    respond({ok: true, version: chrome.runtime.getManifest().version, recording_supported: true, automatic_recording: true, recording_duration_seconds: 8});
+    respond({ok: true, version: chrome.runtime.getManifest().version, recording_supported: true, automatic_recording: true, recording_duration_seconds: 8, multi_target: true});
     return false;
   }
   if (message.action !== "start" || activeJob) {
@@ -75,10 +110,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   activeJob = job;
   run(job).catch(async error => {
     // Never report arbitrary exception strings, which may contain URLs or credentials.
-    const code = /^[A-Z_]{1,60}$/.test(error.code || "") ? error.code : "CAPTURE_FAILED";
+    const code = safeCode(error);
     const last = job.attempts[job.attempts.length - 1];
-    if (last) { last.outcome = "incomplete"; last.reason = `The capture could not be saved (${code}).`; }
-    try { await api(job, "/finish", {status: "incomplete", attempts: job.attempts}); } catch { /* The UI also has a bounded timeout. */ }
+    if (last && last.outcome !== "found") { last.outcome = "incomplete"; last.reason = `The capture could not be saved (${code}).`; }
+    try { await finish(job, {status: "incomplete", attempts: job.attempts}); } catch { /* The UI also has a bounded timeout. */ }
   }).finally(async () => {
     if (job.rules) await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds: job.rules}).catch(() => {});
     try {
@@ -97,7 +132,8 @@ chrome.webRequest.onBeforeRequest.addListener(details => {
   if (!job || details.tabId !== job.tabId) return;
   if (details.type !== "main_frame") {
     const url = new URL(details.url);
-    if (!url.hostname.endsWith(".viewsense.ai") || !url.pathname.startsWith("/api/v1/request/") || job.requests.size >= 160) return;
+    const cap = 160 + 40 * Math.max(0, (job.targets?.length || 1) - 1);
+    if (!url.hostname.endsWith(".viewsense.ai") || !url.pathname.startsWith("/api/v1/request/") || job.requests.size >= cap) return;
   }
   job.requests.set(details.requestId, {visit_id: job.visitId, frame_id: details.frameId,
     document_id: details.documentId, url: details.url, type: details.type, status: null});
@@ -172,10 +208,12 @@ async function collect(job) {
   const documents = job.frameDocuments?.size ? Array.from(job.frameDocuments.values())
     : await bounded(chrome.webNavigation.getAllFrames({tabId: job.tabId}));
   const relevant = new Set([0]);
+  const pairs = searchPairs(job);
   // The mandatory exact network signal identifies which frames deserve time
   // before unrelated ads. Include their ancestors for visibility verification.
   for (const document of documents || []) {
-    if (!matchingNetwork(job, {frame_id: document.frameId, document_id: document.documentId})) continue;
+    const frame = {frame_id: document.frameId, document_id: document.documentId};
+    if (!pairs.some(ids => matchingNetwork(job, frame, ids))) continue;
     let current = document;
     for (let depth = 0; current && depth < 8; depth++) {
       relevant.add(current.frameId);
@@ -246,27 +284,28 @@ function ancestorsVisible(frames, frame) {
   return frame.frame_id === 0;
 }
 
-function matchingNetwork(job, frame) {
+function matchingNetwork(job, frame, ids = job.ids) {
   return Array.from(job.requests.values()).find(record => {
     try {
       const url = new URL(record.url);
       return record.completed && record.visit_id === job.visitId && record.frame_id === frame.frame_id &&
         record.document_id === frame.document_id && record.status >= 200 && record.status < 300 && !record.challenge &&
         url.protocol === "https:" && url.hostname.endsWith(".viewsense.ai") && url.pathname.startsWith("/api/v1/request/") &&
-        (url.searchParams.get("pub_id") || url.searchParams.get("publisher_id")) === job.ids.publisherId &&
-        url.searchParams.get("slotid") === job.ids.slotId;
+        (url.searchParams.get("pub_id") || url.searchParams.get("publisher_id")) === ids.publisherId &&
+        url.searchParams.get("slotid") === ids.slotId;
     } catch { return false; }
   });
 }
 
-function target(job, frames) {
+function target(job, frames, ids = job.ids) {
   for (const frame of frames.values()) {
-    const network = matchingNetwork(job, frame);
+    const network = matchingNetwork(job, frame, ids);
     if (!network || !ancestorsVisible(frames, frame)) continue;
     for (const candidate of frame.candidates) {
+      if (!forPair(candidate, ids)) continue;
       const state = candidate.state;
       const media = state.media || candidate.children.some(child => child.visible && mediaInFrame(frames, child.frame_id, child.document_id));
-      if (state.identity && state.visible && !state.obstructed && media) return {frame, candidate, network};
+      if (state.identity && state.visible && !state.obstructed && media) return {frame, candidate, network, ids};
     }
   }
   return null;
@@ -274,18 +313,18 @@ function target(job, frames) {
 
 // Explain the existing verification gates without changing capture eligibility.
 // These observations belong only to this visit and contain no request headers.
-function verificationReason(job, frames) {
-  if (target(job, frames)) return "The exact placement was observed, but capture did not complete within this page's inspection limits.";
-  const associated = Array.from(frames.values()).filter(frame => matchingNetwork(job, frame));
+function verificationReason(job, frames, ids = job.ids) {
+  if (target(job, frames, ids)) return "The exact placement was observed, but capture did not complete within this page's inspection limits.";
+  const associated = Array.from(frames.values()).filter(frame => matchingNetwork(job, frame, ids));
   if (!associated.length) {
     const requested = Array.from(job.requests.values()).some(record =>
-      matchingNetwork(job, {frame_id: record.frame_id, document_id: record.document_id}));
+      matchingNetwork(job, {frame_id: record.frame_id, document_id: record.document_id}, ids));
     return requested
       ? "The exact placement request completed, but its document could not be inspected in the final check."
       : "No completed successful ViewSense request for this exact Publisher ID and Slot ID was observed in an inspected document.";
   }
   const candidates = associated.flatMap(frame => frame.candidates
-    .filter(candidate => candidate.state.identity).map(candidate => ({frame, candidate})));
+    .filter(candidate => forPair(candidate, ids) && candidate.state.identity).map(candidate => ({frame, candidate})));
   if (!candidates.length) return "The exact placement request completed, but no rendered element with its exact identity was verified.";
   if (!candidates.some(({frame}) => ancestorsVisible(frames, frame))) {
     return "The exact placement was identified, but its containing iframe was outside the viewport, obscured, or could not be verified.";
@@ -296,12 +335,24 @@ function verificationReason(job, frames) {
   return "The exact placement was identified, but loaded creative media could not be verified at the final inspection.";
 }
 
-async function scrollTarget(job, frames) {
-  for (const frame of frames.values()) {
-    const candidate = frame.candidates.find(candidate => candidate.state.identity);
-    if (!candidate) continue;
+// Scroll to an identity candidate of one of `pairs` when any exists; otherwise
+// advance the page scan. `cursor` is the scan position the visit loop keeps:
+// captures and candidate scrolls can move the page, so the page scan resumes
+// from the cursor and lower lazy-loaded slots are not skipped. With several
+// pairs owning identity candidates, `step` rotates among them so one placement
+// that never verifies cannot hold the page for the others.
+async function scrollTarget(job, frames, pairs = [job.ids], {cursor = null, step = 0} = {}) {
+  const owned = [];
+  for (const ids of pairs) {
+    for (const frame of frames.values()) {
+      const candidate = frame.candidates.find(candidate => forPair(candidate, ids) && candidate.state.identity);
+      if (candidate) { owned.push({frame, candidate, ids}); break; }
+    }
+  }
+  if (owned.length) {
+    const {frame, candidate, ids} = owned[step % owned.length];
     await inspectScript({target: {tabId: job.tabId, documentIds: [frame.document_id]}, world: "MAIN",
-      func: (ids, index) => window.__viewSenseExtension.scroll(ids, index), args: [job.ids, candidate.index]});
+      func: (ids, index) => window.__viewSenseExtension.scroll(ids, index), args: [plainIds(ids), candidate.index]});
     let current = frame;
     for (let depth = 0; current.frame_id !== 0 && depth < 8; depth++) {
       const parent = frames.get(current.parent);
@@ -315,14 +366,15 @@ async function scrollTarget(job, frames) {
   const root = frames.get(0) || (job.mainDocument && {document_id: job.mainDocument.documentId});
   if (!root) throw new Error("The publisher document could not be inspected.");
   return inspectScript({target: {tabId: job.tabId, documentIds: [root.document_id]}, world: "MAIN",
-    func: () => {
+    func: cursor => {
+      if (Number.isFinite(cursor)) window.scrollTo({left: scrollX, top: cursor, behavior: "instant"});
       const before = scrollY;
       window.scrollBy({top: Math.round(innerHeight * 0.65), behavior: "instant"});
       return {before, after: scrollY};
-    }});
+    }, args: [cursor]});
 }
 
-async function capture(job, found) {
+async function capture(job, found, ids = job.ids) {
   const before = await bounded(chrome.tabs.get(job.tabId));
   const window = await bounded(chrome.windows.get(job.windowId));
   if (!before.active || !window.focused) throw new Error("Keep the publisher tab active for screenshot capture.");
@@ -335,7 +387,7 @@ async function capture(job, found) {
   finally { chrome.tabs.onActivated.removeListener(switched); }
   const after = await bounded(chrome.tabs.get(job.tabId));
   const frames = await collect(job);
-  const checked = target(job, frames);
+  const checked = target(job, frames, ids);
   if (changed || !after.active || after.url !== before.url || generation !== job.generation || expired(job) ||
       !checked || checked.frame.document_id !== found.frame.document_id || checked.candidate.method !== found.candidate.method ||
       checked.candidate.state.signature !== found.candidate.state.signature ||
@@ -345,7 +397,7 @@ async function capture(job, found) {
     throw error;
   }
   const url = new URL(checked.network.url);
-  url.search = new URLSearchParams({pub_id: job.ids.publisherId, slotid: job.ids.slotId}).toString();
+  url.search = new URLSearchParams({pub_id: ids.publisherId, slotid: ids.slotId}).toString();
   let recording;
   let recording_error;
   if (job.settings?.capture_recording) {
@@ -354,7 +406,7 @@ async function capture(job, found) {
     if (!image && !recording?.frames) throw new Error("No requested output was captured");
   }
   return {image, recording_frames: recording?.frames, recording_scroll_distance: recording?.scroll_distance_pixels, recording_error, final_url: after.url, evidence: {
-    identity_match: true, rendered_element_verified: true, publisher_id: job.ids.publisherId, slot_id: job.ids.slotId,
+    identity_match: true, rendered_element_verified: true, publisher_id: ids.publisherId, slot_id: ids.slotId,
     frame_id: checked.frame.frame_id, document_id: checked.frame.document_id, visit_id: job.visitId,
     association_method: checked.candidate.method, bounding_box: checked.candidate.state.box,
     network: {url: url.href, status: checked.network.status, frame_id: checked.frame.frame_id,
@@ -364,15 +416,50 @@ async function capture(job, found) {
 // Kept separate from the existing screenshot/search implementation.
 if (typeof importScripts === "function") importScripts("recording.js");
 
+const FOUND_REASON = "Exact placement verified and captured by the extension.";
+
+function failureReason(error, recordingFailure) {
+  return recordingFailure
+    ? `Automatic recording could not complete (${recordingFailure}). Keep the publisher tab active and enable the extension's debugger permission.`
+    : error?.code === "DOCUMENT_INSPECTION_UNAVAILABLE"
+      ? "The publisher document could not be inspected; ad presence was not determined."
+    : error?.code === "BROWSER_OPERATION_TIMEOUT"
+      ? "Chrome did not finish a page operation within its time limit; this page was not verified."
+      : "Page inspection or capture could not complete. Keep the publisher tab active while the extension searches.";
+}
+
+// The page-level outcome is "found" when any pair was saved on this page. One
+// searched pair keeps exactly that pair's reason, as single-placement searches did.
+function summarize(attempt) {
+  const entries = Object.values(attempt.targets);
+  const found = entries.filter(entry => entry.outcome === "found").length;
+  const incomplete = entries.find(entry => entry.outcome === "incomplete");
+  if (found) {
+    attempt.outcome = "found";
+    attempt.reason = entries.length === 1 ? entries[0].reason : `Captured ${found} of ${entries.length} placements searched on this page.`;
+  } else if (incomplete) {
+    attempt.outcome = "incomplete"; attempt.reason = incomplete.reason;
+  } else {
+    attempt.outcome = "not_found";
+    attempt.reason = entries.length === 1 ? entries[0].reason
+      : entries.length ? `None of the ${entries.length} placements searched on this page was verified.` : "No verified target observed.";
+  }
+}
+
 async function visit(job, url, stage) {
+  if (!job.targets) { job.targets = [{index: 0, ...plainIds(job.ids)}]; job.pending = new Set([0]); }
   await api(job, "/check-url", {url});
   const started = Date.now();
-  const attempt = {url, page_type: stage, visit_id: crypto.randomUUID(), outcome: "not_found", reason: "No verified target observed.", duration_ms: 0};
+  const attempt = {url, page_type: stage, visit_id: crypto.randomUUID(), outcome: "not_found", reason: "No verified target observed.", duration_ms: 0, targets: {}};
   job.attempts.push(attempt);
   job.visitId = attempt.visit_id;
   job.requests.clear(); job.mainResponse = null; job.ready = false;
   job.mainDocument = null;
   job.frameDocuments = new Map();
+  for (const pair of searchPairs(job)) attempt.targets[pairKey(pair)] = {outcome: "not_found", reason: "No verified target observed."};
+  // Pairs that failed on this page are left for later pages; they stay in job.pending.
+  const pageDone = new Set();
+  const open = () => searchPairs(job).filter(pair => !pageDone.has(pair.index));
   let discoveredLinks = [];
   try {
     await bounded(chrome.tabs.update(job.tabId, {url}), 5000);
@@ -397,6 +484,7 @@ async function visit(job, url, stage) {
       status: job.mainResponse?.status, challenge: job.mainResponse?.challenge});
     if (!access.allowed) {
       attempt.outcome = "blocked"; attempt.reason = access.reason;
+      for (const entry of Object.values(attempt.targets)) Object.assign(entry, {outcome: "blocked", reason: access.reason});
       if (access.state === "access_denied") job.denials += 1;
       if (stage === "home" || access.state === "rate_limited" || job.denials >= 2) job.stop = true;
       return {blocked: true};
@@ -404,52 +492,91 @@ async function visit(job, url, stage) {
     const [links] = await inspectScript({target: {tabId: job.tabId, documentIds: [root.document_id]}, world: "MAIN",
       func: () => window.__viewSenseExtension.links()});
     discoveredLinks = links?.result || [];
-    let captureRetries = 0;
+    const retries = new Map();
+    let cursor = null;
     for (let step = 0; step <= job.settings.max_scrolls && !expired(job); step++) {
       if (!frames.has(0)) {
         // A busy frame can time out once without losing links already discovered.
         frames = await collect(job);
       }
-      const found = target(job, frames);
-      if (found) {
+      if (cursor === null && Number.isFinite(frames.get(0)?.scroll_y)) cursor = frames.get(0).scroll_y;
+      let handled = false;
+      let retry = false;
+      for (const pair of open()) {
+        if (expired(job)) break;
+        if (!target(job, frames, pair)) continue;
         await delay(200);
-        const fresh = target(job, await collect(job));
-        if (fresh) {
-          let screenshot;
-          try { screenshot = await capture(job, fresh); }
-          catch (error) {
-            if (error.code !== "TARGET_CHANGED" || captureRetries >= 1) throw error;
-            captureRetries += 1;
-            frames = await collect(job);
-            continue;
+        const fresh = target(job, await collect(job), pair);
+        if (!fresh) continue;
+        handled = true;
+        const entry = attempt.targets[pairKey(pair)];
+        // One pair's recording failure never explains another pair's outcome.
+        job.recordingFailure = null;
+        const began = Date.now();
+        let screenshot;
+        try { screenshot = await capture(job, fresh, pair); }
+        catch (error) {
+          const used = retries.get(pair.index) || 0;
+          if (error.code === "TARGET_CHANGED" && used < 1) { retries.set(pair.index, used + 1); retry = true; continue; }
+          pageDone.add(pair.index);
+          Object.assign(entry, {outcome: "incomplete", reason: failureReason(error, job.recordingFailure)});
+          continue;
+        }
+        try {
+          await api(job, "/found", {...screenshot, page_type: stage, target_index: pair.index, attempts: job.attempts});
+          job.pending.delete(pair.index);
+          Object.assign(entry, {outcome: "found", reason: FOUND_REASON});
+          // Capture time is returned to the search, bounded per capture and by the ceiling.
+          const extension = Math.min(Date.now() - began, (job.settings.capture_extension_seconds ?? 45) * 1000);
+          job.deadline = Math.min(job.deadline + Math.max(0, extension), job.ceiling ?? job.deadline);
+        } catch (error) {
+          if (error.code === "EXTENSION_JOB_USED") {
+            // The server already holds a result for this pair (or closed the job): never re-capture it.
+            job.pending.delete(pair.index);
+            Object.assign(entry, {outcome: "found", reason: "This placement already has a saved result."});
+          } else {
+            pageDone.add(pair.index);
+            Object.assign(entry, {outcome: "incomplete", reason: `The capture could not be saved (${safeCode(error)}).`});
           }
-          attempt.outcome = "found"; attempt.reason = "Exact placement verified and captured by the extension.";
-          return {capture: {...screenshot, page_type: stage}};
         }
       }
-      await scrollTarget(job, frames);
+      if (!open().length) break;
+      if (retry || handled) frames = await collect(job);
+      if (retry) continue;
+      const moved = await scrollTarget(job, frames, open(), {cursor, step});
+      const after = moved?.[0]?.result?.after;
+      if (Number.isFinite(after)) cursor = after;
       await delay(700);
       frames = await collect(job);
     }
-    attempt.reason = verificationReason(job, frames);
+    for (const pair of open()) attempt.targets[pairKey(pair)].reason = verificationReason(job, frames, pair);
+    summarize(attempt);
     return {links: discoveredLinks};
   } catch (error) {
-    attempt.outcome = "incomplete";
-    attempt.reason = job.recordingFailure
-      ? `Automatic recording could not complete (${job.recordingFailure}). Keep the publisher tab active and enable the extension's debugger permission.`
-      : error.code === "DOCUMENT_INSPECTION_UNAVAILABLE"
-        ? "The publisher document could not be inspected; ad presence was not determined."
-      : error.code === "BROWSER_OPERATION_TIMEOUT"
-        ? "Chrome did not finish a page operation within its time limit; this page was not verified."
-        : "Page inspection or capture could not complete. Keep the publisher tab active while the extension searches.";
+    for (const pair of open()) {
+      Object.assign(attempt.targets[pairKey(pair)], {outcome: "incomplete", reason: failureReason(error)});
+    }
+    summarize(attempt);
+    if (!Object.keys(attempt.targets).length) { attempt.outcome = "incomplete"; attempt.reason = failureReason(error); }
     return {links: discoveredLinks};
-  } finally { attempt.duration_ms = Date.now() - started; }
+  } finally {
+    job.recordingFailure = null;
+    attempt.duration_ms = Date.now() - started;
+  }
 }
 
 async function run(job) {
   job.settings = await api(job, "/start", {});
-  job.ids = {publisherId: job.settings.publisher_id, slotId: job.settings.slot_id};
-  job.deadline = Date.now() + job.settings.timeout_seconds * 1000;
+  const settings = job.settings;
+  job.attempts = job.attempts || [];
+  job.targets = Array.isArray(settings.targets) && settings.targets.length
+    ? settings.targets.map(item => ({index: item.index, publisherId: item.publisher_id, slotId: item.slot_id}))
+    : [{index: 0, publisherId: settings.publisher_id, slotId: settings.slot_id}];
+  job.pending = new Set(job.targets.map(item => item.index));
+  job.ids = plainIds(job.targets[0]);
+  job.started = Date.now();
+  job.ceiling = job.started + (settings.ceiling_seconds ?? settings.timeout_seconds) * 1000;
+  job.deadline = Math.min(job.started + settings.timeout_seconds * 1000, job.ceiling);
   job.denials = 0; job.stop = false;
   // Resolve the app tab again: the user may have moved it since pressing the button.
   const appTab = await bounded(chrome.tabs.get(job.appTabId));
@@ -463,19 +590,21 @@ async function run(job) {
     await chrome.tabs.remove(tab.id);
     throw new Error("The publisher tab could not open in the project's Chrome window.");
   }
-  await rules(job, job.settings.homepage_url);
-  let page = await visit(job, job.settings.homepage_url, "home");
-  if (page.capture) return api(job, "/finish", {status: "found", ...page.capture, attempts: job.attempts});
-  if (!job.stop && !expired(job)) {
+  await rules(job, settings.homepage_url);
+  const searching = () => job.pending.size > 0 && !job.stop && !expired(job);
+  const page = await visit(job, settings.homepage_url, "home");
+  if (searching()) {
     const plan = await api(job, "/plan", {links: page.links || []});
-    for (const [stage, urls] of [["article", plan.articles], ["category", plan.categories]]) {
+    for (const [stage, urls] of [["article", plan.articles || []], ["category", plan.categories || []]]) {
       for (const url of urls) {
-        if (job.stop || expired(job)) break;
-        page = await visit(job, url, stage);
-        if (page.capture) return api(job, "/finish", {status: "found", ...page.capture, attempts: job.attempts});
+        if (!searching()) break;
+        await visit(job, url, stage);
       }
     }
   }
-  const status = expired(job) ? "budget_exhausted" : job.stop ? "blocked" : job.attempts.some(a => a.outcome === "incomplete") ? "incomplete" : "not_found";
-  await api(job, "/finish", {status, attempts: job.attempts});
+  // Found pairs are already stored through /found; this status settles only the rest.
+  // "found" is never sent: it would ask the server to store a capture this body lacks.
+  const status = !job.pending.size ? "not_found" : expired(job) ? "budget_exhausted" : job.stop ? "blocked"
+    : job.attempts.some(a => a.outcome === "incomplete") ? "incomplete" : "not_found";
+  await finish(job, {status, attempts: job.attempts});
 }

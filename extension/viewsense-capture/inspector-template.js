@@ -17,18 +17,28 @@
     });
   }
 
-  window.__viewSenseExtension = {
-    inspect(ids) {
-      const candidates = sharedCandidates(ids).map((candidate, index) => {
-        const state = sharedState(candidate.element, {...ids, method: candidate.method});
-        const children = Array.from(candidate.element.querySelectorAll("iframe,frame")).map(element => {
-          const identity = childFrames.get(element);
-          return {frame_id: identity?.frame_id, document_id: identity?.document_id, visible: sharedFrameVisible(element)};
-        });
-        return {index, method: candidate.method, state, children};
+  function describe(ids, pair) {
+    return sharedCandidates(ids).map((candidate, index) => {
+      const state = sharedState(candidate.element, {...ids, method: candidate.method});
+      const children = Array.from(candidate.element.querySelectorAll("iframe,frame")).map(element => {
+        const identity = childFrames.get(element);
+        return {frame_id: identity?.frame_id, document_id: identity?.document_id, visible: sharedFrameVisible(element)};
       });
-      return {url: location.href, viewport: {width: innerWidth, height: innerHeight},
-        document: sharedDocument(), media_loaded: sharedFrameContent(), candidates, frames: frames()};
+      return {pair, index, method: candidate.method, state, children};
+    });
+  }
+
+  function page(candidates) {
+    return {url: location.href, viewport: {width: innerWidth, height: innerHeight}, scroll_y: scrollY,
+      document: sharedDocument(), media_loaded: sharedFrameContent(), candidates, frames: frames()};
+  }
+
+  window.__viewSenseExtension = {
+    inspect(ids) { return page(describe(ids, 0)); },
+    // One injection per frame inspects every pending pair; `pair` indexes idsList and
+    // `index` stays the position within that pair's own candidates, as scroll() expects.
+    inspectMany(idsList) {
+      return page((Array.isArray(idsList) ? idsList : []).slice(0, 40).flatMap((ids, pair) => describe(ids, pair)));
     },
     scroll(ids, index) {
       const candidate = sharedCandidates(ids)[index];
