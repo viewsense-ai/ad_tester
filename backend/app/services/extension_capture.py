@@ -80,7 +80,10 @@ class ExtensionCaptures:
 
     def prune(self):
         now = time.monotonic()
-        self.jobs = {key: job for key, job in self.jobs.items() if job["deadline"] > now}
+        # An expired job that already holds a stored result stays readable (not authorizable) for the
+        # spreadsheet batch lifetime, so a batch poll can still settle its found rows.
+        self.jobs = {key: job for key, job in self.jobs.items() if job["deadline"] > now
+                     or (now < job["deadline"] + 7200 and any(t["result"] is not None for t in job.get("targets", [])))}
 
     def issue(self, request):
         self.prune()

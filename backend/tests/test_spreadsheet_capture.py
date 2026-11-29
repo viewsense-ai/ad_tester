@@ -2,6 +2,7 @@ import asyncio
 import base64
 from io import BytesIO
 from types import SimpleNamespace
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 from xml.sax.saxutils import escape
@@ -383,6 +384,20 @@ class SpreadsheetApiTests(unittest.IsolatedAsyncioTestCase):
         batch = (await self.client.get(self.path, headers=self.headers)).json()
         self.assertEqual([item["state"] for item in batch["items"]], ["completed", "failed", "failed"])
         self.assertEqual(batch["items"][1]["message"], "The extension search expired without a result.")
+
+    async def test_pruned_ticket_keeps_found_rows_until_synchronized(self):
+        other = {**self.placements[3], "url": "https://93.184.216.35/"}
+        await self.reload(self.placements[:3] + [other])
+        ticket, path, headers = await self.start_extension()
+        await self.client.post(path + "/found", headers=headers, json=self.found_body(0, "168"))
+        self.extension_jobs()[ticket["id"]]["deadline"] = time.monotonic() - 1
+        self.assertEqual((await self.client.post(path + "/finish", headers=headers, json={"status": "not_found"})).status_code, 404)
+        await self.run_item(3, "extension")
+        self.assertIn(ticket["id"], self.extension_jobs())
+        batch = (await self.client.get(self.path, headers=self.headers)).json()
+        self.assertEqual([item["state"] for item in batch["items"]], ["completed", "failed", "failed", "running"])
+        self.assertEqual(batch["items"][1]["message"], "The extension search expired without a result.")
+        self.assertEqual((await self.client.get(self.path + "/items/0/image", headers=self.headers)).content, png())
 
     async def test_extension_abandon_fails_whole_group_while_pending(self):
         await self.reload(self.placements[:3])
