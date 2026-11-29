@@ -82,7 +82,10 @@ export function useSpreadsheetCapture(disabled: boolean) {
         // One search covers every pending row for the same website, so show them all searching.
         const inGroup = (item: SpreadsheetBatch["items"][number]) => item.index === placement.index
           || (item.state === "pending" && item.url === placement.url);
-        if (method === "extension" && !extensionMultiTarget && current.items.filter(item => item.state === "pending" && item.url === placement.url).length > 1) {
+        // The ticket holds one target per unique publisher/slot pair, so count pairs, not rows.
+        const pendingPairs = new Set(current.items.filter(item => item.state === "pending" && item.url === placement.url)
+          .map(item => `${item.publisher_id}/${item.slot_id}`));
+        if (method === "extension" && !extensionMultiTarget && pendingPairs.size > 1) {
           throw new Error("Reload the ViewSense extension in chrome://extensions (version 1.4.0) and refresh this page to search several placements at once.");
         }
         setBatch({ ...current, items: current.items.map(item => inGroup(item) ? {

@@ -270,6 +270,36 @@ class ExtensionCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(job["targets"][0]["object_name"])
         self.assertEqual(job["object_name"], job["targets"][0]["object_name"])
 
+    async def test_finish_uses_each_pairs_own_page_outcome(self):
+        path, headers, ticket = self.issue_pair()
+        await self.client.post(path + "/start", headers=headers)
+        await self.client.post(path + "/found", headers=headers, json=self.found(0, "213"))
+        attempts = [{"url": self.original["requested_url"], "page_type": "home", "outcome": "found",
+                     "reason": "Captured 1 of 2 placements searched on this page.", "duration_ms": 5,
+                     "targets": {"3/213": {"outcome": "found", "reason": "Captured."},
+                                 "3/214": {"outcome": "not_found", "reason": "Slot 214 never rendered."}}}]
+        finish = await self.client.post(path + "/finish", headers=headers, json={"status": "not_found", "attempts": attempts})
+        self.assertEqual(finish.status_code, 200)
+        job = self.jobs.jobs[ticket["id"]]
+        self.assertEqual(job["targets"][0]["state"], "found")
+        second = job["targets"][1]["result"]
+        self.assertEqual(second["status"], "not_found")
+        self.assertEqual(second["attempts"][0]["outcome"], "not_found")
+        self.assertEqual(second["attempts"][0]["reason"], "Slot 214 never rendered.")
+
+    async def test_finish_marks_pair_incomplete_from_its_own_entries(self):
+        path, headers, ticket = self.issue_pair()
+        await self.client.post(path + "/start", headers=headers)
+        attempts = [{"url": self.original["requested_url"], "page_type": "home", "outcome": "not_found",
+                     "reason": "x", "duration_ms": 5,
+                     "targets": {"3/213": {"outcome": "not_found", "reason": "Not seen."},
+                                 "3/214": {"outcome": "incomplete", "reason": "Capture failed."}}}]
+        await self.client.post(path + "/finish", headers=headers, json={"status": "not_found", "attempts": attempts})
+        job = self.jobs.jobs[ticket["id"]]
+        self.assertEqual(job["targets"][0]["result"]["status"], "not_found")
+        self.assertEqual(job["targets"][1]["result"]["status"], "incomplete")
+        self.assertEqual(job["targets"][1]["result"]["attempts"][0]["reason"], "Capture failed.")
+
     async def test_finish_waits_for_in_flight_found(self):
         import asyncio
         import threading

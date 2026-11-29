@@ -266,8 +266,16 @@ class ExtensionCaptures:
         if status == "found" and first["state"] == "pending":
             await self.store_found(job, 0, body)
         outcome = "not_found" if status == "found" else status
-        settled = [(target, await self.base_result(job, target, body, outcome))
-                   for target in job["targets"] if target["state"] == "pending"]
+        settled = []
+        for target in job["targets"]:
+            if target["state"] != "pending":
+                continue
+            result = await self.base_result(job, target, body, outcome)
+            # A pair whose own page entry is incomplete (its capture or save failed) is incomplete
+            # even when other pairs on that page ended the run as not_found.
+            if outcome == "not_found" and any(attempt["outcome"] == "incomplete" for attempt in result["attempts"]):
+                result["status"] = "incomplete"
+            settled.append((target, result))
         for target, result in settled:
             target.update(state="failed", result=result)
         found = sum(target["state"] == "found" for target in job["targets"])
@@ -291,9 +299,16 @@ class ExtensionCaptures:
         attempts = body.get("attempts", [])
         if not isinstance(attempts, list):
             raise ApiError(422, "INVALID_EXTENSION_RESULT", "Invalid page attempts.")
+        key = f"{target['publisher_id']}/{target['slot_id']}"
         for attempt in attempts[:6]:
             if not isinstance(attempt, dict):
                 continue
+            # The page-level outcome summarizes every pair searched there; this target's own
+            # entry (when the extension sent one) is what its search details must show.
+            targets = attempt.get("targets")
+            own = targets.get(key) if isinstance(targets, dict) else None
+            if isinstance(own, dict):
+                attempt = {**attempt, "outcome": own.get("outcome", ""), "reason": own.get("reason", "")}
             result["attempts"].append({"url": str(attempt.get("url", ""))[:4096], "final_url": None,
                 "page_type": attempt.get("page_type") if attempt.get("page_type") in ("home", "article", "category") else "home",
                 "classification": "unknown", "visit_id": str(attempt.get("visit_id", ""))[:100],

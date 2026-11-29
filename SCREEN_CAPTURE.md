@@ -85,7 +85,7 @@ UI copy for each status lives in `components/CaptureResult.tsx:8-15`. The extens
 flowchart LR
   subgraph Browser["User's Chrome"]
     UI["Next.js /sites page<br/>SiteChecker.tsx"]
-    EXT["ViewSense Capture Fallback<br/>extension v1.3.1"]
+    EXT["ViewSense Capture Fallback<br/>extension v1.4.0"]
     PUBTAB["Publisher tab<br/>(extension-owned)"]
   end
 
@@ -311,7 +311,7 @@ sequenceDiagram
 
 > **Note (v1.4.0).** The extension searches all of a website's placements in one pass and the batch page shows each row as it is found.
 
-**Extension manifest** (`extension/viewsense-capture/manifest.json`): MV3, version **1.3.1** (`:4`), min Chrome 119, incognito not allowed. Permissions: `scripting, tabs, webRequest, webNavigation, declarativeNetRequest, debugger` (`:7`); host permissions `<all_urls>` (`:9`). Content script `bridge.js` on `http://localhost/*` and `http://127.0.0.1/*`, but it only acts on origin `:3000` path `/sites` (`bridge.js:3`).
+**Extension manifest** (`extension/viewsense-capture/manifest.json`): MV3, version **1.4.0** (`:4`), min Chrome 119, incognito not allowed. Permissions: `scripting, tabs, webRequest, webNavigation, declarativeNetRequest, debugger` (`:7`); host permissions `<all_urls>` (`:9`). Content script `bridge.js` on `http://localhost/*` and `http://127.0.0.1/*`, but it only acts on origin `:3000` path `/sites` (`bridge.js:3`).
 
 #### Message protocol (page ↔ extension)
 
@@ -485,7 +485,7 @@ sequenceDiagram
 
 > **Note.** With the extension method, all pending rows of one website run as a single search (extension v1.4.0) and rows complete live on the page.
 
-**Chain.** Upload → `extractSpreadsheet()` (`lib/spreadsheetApi.ts:25-30`) → `POST /api/spreadsheet-searches` (`spreadsheet_capture.py:107-131`) → `read_workbook()` (`workbook_reader.py:42-119`) → Gemini mapping (`workbook_extractor.py:78-123`) → batch job. Run → `useSpreadsheetCapture.run()` (`lib/useSpreadsheetCapture.ts:55-122`) → per-item `POST …/items/{i}/run` (`spreadsheet_capture.py:137-167`).
+**Chain.** Upload → `extractSpreadsheet()` (`lib/spreadsheetApi.ts:25-30`) → `POST /api/spreadsheet-searches` (`spreadsheet_capture.py:107-131`) → `read_workbook()` (`workbook_reader.py:42-119`) → Gemini mapping (`workbook_extractor.py:78-123`) → batch job. Run → `useSpreadsheetCapture.run()` (`lib/useSpreadsheetCapture.ts`) → per-item `POST …/items/{i}/run` (`spreadsheet_capture.py:137-167`).
 
 #### Workbook parsing (safe, deterministic)
 
@@ -896,7 +896,7 @@ Severity is the effect on the operator **in the default deployment** (API on `12
 | M6 | State lost on restart | `extension_capture.py:57-60`, `spreadsheet_capture.py:30-31` | Tickets, batches and object names are in memory only. A backend restart loses batches, and their already-stored files become unreachable from the UI. | Persist job metadata (SQLite or Redis) or document the limitation clearly. |
 | M7 | Coverage reporting | `backend/app/services/ad_search_service.py:220`, `:227` | `coverage_complete` is true even when candidates were cut by the 3-article / 2-category limits. A `not_found` with `coverage_complete: true` can hide a placement in article #5. `stage_summary` does carry `candidates_discovered` next to `attempt_count` (`:244-246`), but the top-level flag and the summary text read as "fully covered". | Set `coverage_complete=false` (or a separate `truncated` flag) when candidates exceed the limits, and say so in `summary`. |
 | M10 | Extension UX | `components/SiteChecker.tsx:39`, `lib/extensionCapture.ts:13` | If the `start` acknowledgement takes over 4 s, the user sees "Install or reload the extension…" while the job may already be running. The first job's result is orphaned, because nothing polls it. A retry is rejected with "already running" (`background.js:65`) until the first job ends. The single path has no `/abandon` equivalent. | Poll the ticket once before showing the error, and surface the running job instead of an install error. |
-| M12 | Polling ceiling | `components/SiteChecker.tsx:40-48`, `lib/useSpreadsheetCapture.ts:67-72`, `:102-106` | The single-search loop is 200 × (1 s + up to 10 s GET), about 37 min. The batch loops are 220 × (1 s + up to 15 s GET, `lib/spreadsheetApi.ts:37`), about 59 min. None are cancelled on unmount. | Use a wall-clock deadline and an `AbortController` tied to component lifetime. |
+| M12 | Polling ceiling | `components/SiteChecker.tsx:40-48`, `lib/useSpreadsheetCapture.ts` (`run()` polling loops) | The single-search loop is 200 × (1 s + up to 10 s GET), about 37 min. The batch loops are 220 × (1 s + up to 15 s GET, `lib/spreadsheetApi.ts:37`), about 59 min. None are cancelled on unmount. | Use a wall-clock deadline and an `AbortController` tied to component lifetime. |
 | M13 | Extension permissions | `extension/viewsense-capture/manifest.json:7`, `:9` | `debugger` + `<all_urls>` + `webRequest` + `scripting` is a large blast radius if the extension or its update path is compromised. | Use `optional_permissions` and request `debugger` only when recording. Narrow host permissions where possible. |
 
 ### Low
@@ -931,7 +931,7 @@ Severity is the effect on the operator **in the default deployment** (API on `12
 
 | Doc claim | Code reality |
 |---|---|
-| `README.md:71`, `backend/README.md:47`: "extension version 1.3.0" | `manifest.json:4` is **1.3.1** |
+| `README.md:71`, `backend/README.md:47`: "extension version 1.3.0" | `manifest.json:4` is **1.4.0** |
 | `extension/viewsense-capture/README.md:82-84` lists permissions as activeTab/all_urls/scripting/webRequest | `manifest.json:7` also has `debugger, tabs, webNavigation, declarativeNetRequest` |
 | `AGENTS.md:16-19`, `:107-113`: Site Checks = `lib/siteRunner.ts` + `/api/sites/*` | Live `/sites` uses FastAPI + extension (`components/SiteChecker.tsx:4-5`) |
 | `backend/README.md:387`, `:430`: "59 backend tests passed" | 202 test functions in 15 modules |
