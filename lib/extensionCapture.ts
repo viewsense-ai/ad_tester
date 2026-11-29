@@ -1,5 +1,5 @@
 // The content-script bridge avoids asking users to copy an extension ID.
-export function contactCaptureExtension(action: "ping" | "start", job?: { id: string; token: string }): Promise<{ recording_supported?: boolean; automatic_recording?: boolean; recording_duration_seconds?: number }> {
+export function contactCaptureExtension(action: "ping" | "start", job?: { id: string; token: string }): Promise<{ recording_supported?: boolean; automatic_recording?: boolean; recording_duration_seconds?: number; multi_target?: boolean }> {
   return new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
     const message = {channel: "viewsense-app", id, action, job};
@@ -18,7 +18,7 @@ export function contactCaptureExtension(action: "ping" | "start", job?: { id: st
       window.clearTimeout(timer);
       window.clearInterval(readiness);
       window.removeEventListener("message", receive);
-      if (event.data.ok) resolve({ recording_supported: event.data.recording_supported === true, automatic_recording: event.data.automatic_recording === true, recording_duration_seconds: event.data.recording_duration_seconds });
+      if (event.data.ok) resolve({ recording_supported: event.data.recording_supported === true, automatic_recording: event.data.automatic_recording === true, recording_duration_seconds: event.data.recording_duration_seconds, multi_target: event.data.multi_target === true });
       else reject(new Error(event.data.error || "The extension could not start."));
     }
 

@@ -58,8 +58,10 @@ export function useSpreadsheetCapture(disabled: boolean) {
     setRunning(true);
     setError("");
     try {
+      let extensionMultiTarget = false;
       if (method === "extension") {
         const extension = await contactCaptureExtension("ping");
+        extensionMultiTarget = extension.multi_target === true;
         if (options.capture_recording && (!extension.automatic_recording || extension.recording_duration_seconds !== 8)) throw new Error("Reload the ViewSense extension in chrome://extensions, and refresh this page to enable eight-second MP4 recording.");
       }
       let current: SpreadsheetBatch = await batchRequest(ticket);
@@ -77,9 +79,12 @@ export function useSpreadsheetCapture(disabled: boolean) {
         // A prior result can stop unvisited placements when a host-wide restriction is evidenced.
         if (current.items[placement.index].state !== "pending") continue;
         setMessage(`Searching placement ${placement.index + 1} of ${current.items.length}...`);
-        // A Playwright search covers every pending row for the same website, so show them all searching.
+        // One search covers every pending row for the same website, so show them all searching.
         const inGroup = (item: SpreadsheetBatch["items"][number]) => item.index === placement.index
-          || (method === "playwright" && item.state === "pending" && item.url === placement.url);
+          || (item.state === "pending" && item.url === placement.url);
+        if (method === "extension" && !extensionMultiTarget && current.items.filter(item => item.state === "pending" && item.url === placement.url).length > 1) {
+          throw new Error("Reload the ViewSense extension in chrome://extensions (version 1.4.0) and refresh this page to search several placements at once.");
+        }
         setBatch({ ...current, items: current.items.map(item => inGroup(item) ? {
           ...item, state: "running", message: "Searching homepage, articles, then categories...",
         } : item) });
@@ -116,12 +121,14 @@ export function useSpreadsheetCapture(disabled: boolean) {
             // Only abandon a job that never started. An uncertain acknowledgement must not cause duplicate searches.
             try { current = await batchRequest(ticket, `/items/${placement.index}/abandon`, {}); } catch { /* Poll the existing job. */ }
           }
-          for (let poll = 0; current.items[placement.index].state === "running" && poll < 220; poll++) {
+          // The server completes each found row live; wait until no row of this website is still running.
+          const groupRunning = (batch: SpreadsheetBatch) => batch.items.some(item => item.url === placement.url && item.state === "running");
+          for (let poll = 0; groupRunning(current) && poll < 360; poll++) {
             await pause(1000);
             current = await batchRequest(ticket);
             setBatch(current);
           }
-          if (current.items[placement.index].state === "running") {
+          if (groupRunning(current)) {
             throw new Error("The extension has not finished. Other screenshots are saved; check its publisher tab before starting again.");
           }
           await pause(500);

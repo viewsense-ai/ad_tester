@@ -309,6 +309,8 @@ sequenceDiagram
 
 **Install (one time).** `chrome://extensions` → Developer mode → Load unpacked → `extension/viewsense-capture` → refresh `/sites` (`components/SiteChecker.tsx:155-157`, `extension/viewsense-capture/README.md`).
 
+> **Note (v1.4.0).** The extension searches all of a website's placements in one pass and the batch page shows each row as it is found.
+
 **Extension manifest** (`extension/viewsense-capture/manifest.json`): MV3, version **1.3.1** (`:4`), min Chrome 119, incognito not allowed. Permissions: `scripting, tabs, webRequest, webNavigation, declarativeNetRequest, debugger` (`:7`); host permissions `<all_urls>` (`:9`). Content script `bridge.js` on `http://localhost/*` and `http://127.0.0.1/*`, but it only acts on origin `:3000` path `/sites` (`bridge.js:3`).
 
 #### Message protocol (page ↔ extension)
@@ -480,6 +482,8 @@ sequenceDiagram
 ### 4.4 XLSX batch capture and ZIP download
 
 **Purpose.** Capture many placements in one go from an operator's existing workbook (which contains ViewSense `<script>` tags and website names), without manual re-typing.
+
+> **Note.** With the extension method, all pending rows of one website run as a single search (extension v1.4.0) and rows complete live on the page.
 
 **Chain.** Upload → `extractSpreadsheet()` (`lib/spreadsheetApi.ts:25-30`) → `POST /api/spreadsheet-searches` (`spreadsheet_capture.py:107-131`) → `read_workbook()` (`workbook_reader.py:42-119`) → Gemini mapping (`workbook_extractor.py:78-123`) → batch job. Run → `useSpreadsheetCapture.run()` (`lib/useSpreadsheetCapture.ts:55-122`) → per-item `POST …/items/{i}/run` (`spreadsheet_capture.py:137-167`).
 
