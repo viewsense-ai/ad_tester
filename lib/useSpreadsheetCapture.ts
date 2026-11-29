@@ -77,10 +77,27 @@ export function useSpreadsheetCapture(disabled: boolean) {
         // A prior result can stop unvisited placements when a host-wide restriction is evidenced.
         if (current.items[placement.index].state !== "pending") continue;
         setMessage(`Searching placement ${placement.index + 1} of ${current.items.length}...`);
-        setBatch({ ...current, items: current.items.map(item => item.index === placement.index ? {
+        // A Playwright search covers every pending row for the same website, so show them all searching.
+        const inGroup = (item: SpreadsheetBatch["items"][number]) => item.index === placement.index
+          || (method === "playwright" && item.state === "pending" && item.url === placement.url);
+        setBatch({ ...current, items: current.items.map(item => inGroup(item) ? {
           ...item, state: "running", message: "Searching homepage, articles, then categories...",
         } : item) });
-        const started = await batchRequest(ticket, `/items/${placement.index}/run`, { method, ...options });
+        const runPromise = batchRequest(ticket, `/items/${placement.index}/run`, { method, ...options });
+        if (method === "playwright") {
+          // The request blocks until the shared search ends; show rows as the server completes them.
+          let settled = false;
+          const whenSettled = runPromise.then(() => { settled = true; }, () => { settled = true; });
+          while (!settled) {
+            await Promise.race([pause(1000), whenSettled]);
+            if (settled) break;
+            try {
+              current = await batchRequest(ticket);
+              setBatch(current);
+            } catch { /* Keep waiting for the run request. */ }
+          }
+        }
+        const started = await runPromise;
         current = started.batch;
         setBatch(current);
         if (started.extension_ticket) {
