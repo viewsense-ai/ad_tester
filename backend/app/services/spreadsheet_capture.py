@@ -48,8 +48,11 @@ class SpreadsheetCaptures:
             if item["state"] != "running" or not item.get("extension_job"):
                 continue
             extension = self.extension.jobs.get(item["extension_job"])
-            if extension and extension["state"] == "completed":
-                self.finish(item, extension["result"], {"screenshot": extension.get("object_name"), "recording": extension.get("recording_object_name")})
+            index = item.get("extension_target", 0)
+            target = (extension or {}).get("targets", [])[index:index + 1]
+            result = self.extension.target_result(extension, index) if extension else None
+            if result is not None:
+                self.finish(item, result, {"screenshot": target[0].get("object_name"), "recording": target[0].get("recording_object_name")})
             elif not extension or extension["deadline"] <= time.monotonic():
                 item.update(state="failed", message="The extension search expired without a result.")
             else:
@@ -71,7 +74,7 @@ class SpreadsheetCaptures:
     def view(self, job):
         self.synchronize(job)
         return {"filename": job["filename"], "items": [
-            {key: value for key, value in item.items() if key not in ("object_name", "recording_object_name", "extension_job")}
+            {key: value for key, value in item.items() if key not in ("object_name", "recording_object_name", "extension_job", "extension_target")}
             for item in job["items"]
         ]}
 
@@ -143,7 +146,7 @@ class SpreadsheetCaptures:
             if item["state"] != "pending" or any(row["state"] == "running" for row in job["items"]):
                 raise ApiError(409, "BATCH_ITEM_BUSY", "Search pending placements one at a time.")
             job["deadline"] = time.monotonic() + 7200
-            if body.method == "playwright" and self.capture_many:
+            if body.method == "extension" or (body.method == "playwright" and self.capture_many):
                 # One shared search per website: every pending row for this URL runs together.
                 group = [row for row in job["items"] if row is item or (row["state"] == "pending" and row["url"] == item["url"])]
             else:
@@ -152,12 +155,15 @@ class SpreadsheetCaptures:
                 row.update(state="running", method=body.method, message="Searching homepage, articles, then categories...")
             try:
                 if body.method == "extension":
-                    placement = AdScreenshotRequest(url=item["url"], publisher_id=item["publisher_id"], slot_id=item["slot_id"],
-                                                   capture_screenshot=body.capture_screenshot, capture_recording=body.capture_recording)
+                    pairs = list(dict.fromkeys((row["publisher_id"], row["slot_id"]) for row in group))
+                    placement = MultiPlacementRequest(
+                        url=item["url"], targets=[PlacementTarget(publisher_id=p, slot_id=s) for p, s in pairs],
+                        capture_screenshot=body.capture_screenshot, capture_recording=body.capture_recording)
                     await validate_public_url(placement.url)
                     await asyncio.to_thread(self.storage.ensure_bucket)
                     ticket = self.extension.issue(placement)
-                    item["extension_job"] = ticket["id"]
+                    for row in group:
+                        row.update(extension_job=ticket["id"], extension_target=pairs.index((row["publisher_id"], row["slot_id"])))
                     return {"batch": self.view(job), "extension_ticket": ticket}
                 if len(group) == 1 and not self.capture_many:
                     placement = AdScreenshotRequest(url=item["url"], publisher_id=item["publisher_id"], slot_id=item["slot_id"],
@@ -228,7 +234,9 @@ class SpreadsheetCaptures:
             if item["state"] != "running" or not extension or extension["state"] != "pending":
                 raise ApiError(409, "BATCH_ITEM_BUSY", "The extension already started. Wait for its result.")
             self.extension.jobs.pop(item["extension_job"])
-            item.update(state="failed", message="The Chrome extension could not start this placement search.")
+            for row in job["items"]:
+                if row["state"] == "running" and row.get("extension_job") == item["extension_job"]:
+                    row.update(state="failed", message="The Chrome extension could not start this placement search.")
             return self.view(job)
 
         @app.get("/api/spreadsheet-searches/{identifier}/items/{index}/recording")

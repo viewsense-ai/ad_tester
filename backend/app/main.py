@@ -280,6 +280,7 @@ def create_app(settings=None, capture_service=None, storage_service=None, ad_sea
                 active_captures -= 1
 
     app.state.capture_placements = capture_placements
+    app.state.extension_captures = extension_captures
     spreadsheet_captures = SpreadsheetCaptures(
         workbook_extractor or WorkbookExtractor(settings), storage_service, extension_captures, capture_placement,
         capture_placements,

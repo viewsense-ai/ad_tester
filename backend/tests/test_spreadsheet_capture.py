@@ -162,6 +162,9 @@ class SpreadsheetApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.aclose()
 
+    def extension_jobs(self):
+        return self.app.state.extension_captures.jobs
+
     async def capture(self, request):
         found = request.slot_id != "169"
         return {"status": "found" if found else "not_found", "publisher_id": request.publisher_id,
@@ -333,8 +336,67 @@ class SpreadsheetApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_extension_method_still_one_row(self):
         response = await self.run_item(0, "extension")
         self.assertIsNotNone(response.json()["extension_ticket"])
-        self.assertEqual(await self.states(), ["running", "pending", "pending", "pending"])
+        self.assertEqual(await self.states(), ["running"] * 4)
         self.search_many.assert_not_awaited()
+
+    async def start_extension(self, index=0):
+        ticket = (await self.run_item(index, "extension")).json()["extension_ticket"]
+        path = "/api/extension-searches/" + ticket["id"]
+        headers = {"Authorization": "Bearer " + ticket["token"]}
+        self.assertEqual((await self.client.post(path + "/start", headers=headers)).status_code, 200)
+        return ticket, path, headers
+
+    def found_body(self, target, slot):
+        return {"target_index": target, "status": "found", "final_url": self.placements[0]["url"], "page_type": "home",
+                "image": base64.b64encode(png()).decode(), "evidence": {
+                    "identity_match": True, "rendered_element_verified": True, "publisher_id": "24", "slot_id": slot,
+                    "frame_id": 0, "document_id": "document-1", "visit_id": "visit-1",
+                    "association_method": "viewsense_v5_slot_registry", "bounding_box": {"x": 0, "y": 0, "width": 100, "height": 100},
+                    "network": {"url": f"https://delivery.viewsense.ai/api/v1/request/?pub_id=24&slotid={slot}", "status": 200,
+                                "frame_id": 0, "document_id": "document-1", "visit_id": "visit-1"}}}
+
+    async def test_extension_run_issues_one_ticket_per_website(self):
+        other = {**self.placements[3], "url": "https://93.184.216.35/"}
+        await self.reload(self.placements[:3] + [other])
+        response = await self.run_item(0, "extension")
+        ticket = response.json()["extension_ticket"]
+        self.assertIsNotNone(ticket)
+        self.assertEqual(await self.states(), ["running"] * 3 + ["pending"])
+        self.assertEqual(len(self.extension_jobs()), 1)
+        self.assertEqual(len(self.extension_jobs()[ticket["id"]]["targets"]), 3)
+        items = response.json()["batch"]["items"]
+        self.assertNotIn("extension_target", items[0])
+
+    async def test_extension_row_completes_when_its_target_is_found(self):
+        await self.reload(self.placements[:3])
+        ticket, path, headers = await self.start_extension()
+        found = await self.client.post(path + "/found", headers=headers, json=self.found_body(1, "167"))
+        self.assertEqual(found.status_code, 200)
+        self.assertEqual(await self.states(), ["running", "completed", "running"])
+        self.assertEqual((await self.client.get(self.path + "/items/1/image", headers=self.headers)).content, png())
+
+    async def test_expiry_keeps_found_rows(self):
+        await self.reload(self.placements[:3])
+        ticket, path, headers = await self.start_extension()
+        await self.client.post(path + "/found", headers=headers, json=self.found_body(0, "168"))
+        self.extension_jobs()[ticket["id"]]["deadline"] = 0
+        batch = (await self.client.get(self.path, headers=self.headers)).json()
+        self.assertEqual([item["state"] for item in batch["items"]], ["completed", "failed", "failed"])
+        self.assertEqual(batch["items"][1]["message"], "The extension search expired without a result.")
+
+    async def test_extension_abandon_fails_whole_group_while_pending(self):
+        await self.reload(self.placements[:3])
+        ticket = (await self.run_item(0, "extension")).json()["extension_ticket"]
+        response = await self.client.post(self.path + "/items/1/abandon", headers=self.headers)
+        self.assertEqual([item["state"] for item in response.json()["items"]], ["failed"] * 3)
+        self.assertNotIn(ticket["id"], self.extension_jobs())
+
+    async def test_extension_duplicate_rows_share_target(self):
+        await self.reload([self.placements[0], dict(self.placements[0], source="Ads!C9"), self.placements[1]])
+        ticket, path, headers = await self.start_extension()
+        self.assertEqual(len(self.extension_jobs()[ticket["id"]]["targets"]), 2)
+        await self.client.post(path + "/found", headers=headers, json=self.found_body(0, "168"))
+        self.assertEqual(await self.states(), ["completed", "completed", "running"])
 
     async def test_authorization_empty_zip_oversize_and_unknown_method(self):
         self.assertEqual((await self.client.get(self.path)).status_code, 404)
@@ -405,7 +467,7 @@ class SpreadsheetApiTests(unittest.IsolatedAsyncioTestCase):
         await self.run_item(0, "extension")
         response = await self.client.post(self.path + "/items/0/abandon", headers=self.headers)
         self.assertEqual(response.json()["items"][0]["state"], "failed")
-        self.assertEqual((await self.run_item(1)).status_code, 200)
+        self.assertEqual(await self.states(), ["failed"] * 4)
 
     async def test_no_selected_output_is_rejected_before_search(self):
         response = await self.client.post(self.path + "/items/0/run", headers=self.headers,
