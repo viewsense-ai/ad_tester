@@ -34,10 +34,10 @@ Site Checks answers one question for an ad-tech operator: **"Is *our* ad, for th
 
 Given a website URL, a **Publisher ID** and a **Slot ID**, the system:
 
-1. Opens the publisher's **homepage**, then up to **3 articles**, then up to **2 categories** (`backend/app/services/ad_search_service.py:145-170`, `backend/app/config.py:40-41`).
+1. Opens the publisher's **homepage**, then up to **3 articles**, then up to **2 categories** (`screen_capture_backend/app/services/ad_search_service.py:145-170`, `screen_capture_backend/app/config.py:40-41`).
 2. On each page, looks for the ViewSense ad tag with the **exact** publisher/slot IDs, scrolls through the page, and checks that the creative is **visible, unobstructed and loaded**.
-3. Requires **attributable network evidence**: a successful ViewSense ad request (`/api/v1/request/`) from the same frame with the same IDs (`backend/app/services/network_observer.py:77-85`).
-4. Only then saves a **PNG screenshot** (1440×900 viewport on the Playwright path; the visible tab size, 100–10000 px per side, on the extension path — `extension_capture.py:46`, `:277-278`) and/or an **8-second MP4 recording** to MinIO and returns signed preview/download links (`backend/app/main.py:133-170`).
+3. Requires **attributable network evidence**: a successful ViewSense ad request (`/api/v1/request/`) from the same frame with the same IDs (`screen_capture_backend/app/services/network_observer.py:77-85`).
+4. Only then saves a **PNG screenshot** (1440×900 viewport on the Playwright path; the visible tab size, 100–10000 px per side, on the extension path — `extension_capture.py:46`, `:277-278`) and/or an **8-second MP4 recording** to MinIO and returns signed preview/download links (`screen_capture_backend/app/main.py:133-170`).
 
 It can run in three ways — all from the same form:
 
@@ -51,7 +51,7 @@ It can run in three ways — all from the same form:
 
 | Term | Meaning in code |
 |---|---|
-| **Publisher ID / Slot ID** | Digit strings, 1–32 chars (`backend/app/schemas.py:38-51`, `components/SiteChecker.tsx:70-73`). Match ViewSense `data-pub-id` / `data-slotid` and the `pub_id` / `slotid` query params. |
+| **Publisher ID / Slot ID** | Digit strings, 1–32 chars (`screen_capture_backend/app/schemas.py:38-51`, `components/SiteChecker.tsx:70-73`). Match ViewSense `data-pub-id` / `data-slotid` and the `pub_id` / `slotid` query params. |
 | **Placement** | One (URL, publisher ID, slot ID) triple. |
 | **Exact placement** | A DOM element bound to those IDs by one of three identity methods (§4.5). Identity, not position or size. |
 | **Attributable network evidence** | Same-frame ViewSense `/api/v1/request/` response, 2xx, matching IDs, no failure, no Cloudflare challenge. |
@@ -63,14 +63,14 @@ It can run in three ways — all from the same form:
 
 | Status | Meaning | Set at |
 |---|---|---|
-| `found` | Verified capture saved | `backend/app/services/ad_search_service.py:750` |
+| `found` | Verified capture saved | `screen_capture_backend/app/services/ad_search_service.py:750` |
 | `not_found` | Search completed within limits, target never seen | default, `ad_search_service.py:72` |
 | `target_unverified` | A candidate was seen but rendering could not be verified (obstructed, changed, 401/403/429 on ad request) | `ad_search_service.py:234-235` |
 | `blocked` | Coverage incomplete and last access state was challenge / access_denied / rate_limited / authentication_required | `ad_search_service.py:231-233` |
 | `budget_exhausted` | Overall or per-page time budget ran out | `ad_search_service.py:228-229` |
 | `incomplete` | Coverage incomplete for another reason | `ad_search_service.py:231-233` |
 
-UI copy for each status lives in `components/CaptureResult.tsx:8-15`. The extension path can only report `found`, `not_found`, `blocked`, `budget_exhausted` and `incomplete` — never `target_unverified` (`backend/app/services/extension_capture.py:210`).
+UI copy for each status lives in `components/CaptureResult.tsx:8-15`. The extension path can only report `found`, `not_found`, `blocked`, `budget_exhausted` and `incomplete` — never `target_unverified` (`screen_capture_backend/app/services/extension_capture.py:210`).
 
 ---
 
@@ -132,8 +132,8 @@ flowchart LR
 | Batch UI | `components/SpreadsheetCapture.tsx`, `lib/useSpreadsheetCapture.ts` | Upload box, batch runner hook, results list, ZIP. |
 | Result card | `components/CaptureResult.tsx`, `components/CaptureIcon.tsx` | Status, media preview, downloads, attempt table. |
 | API clients | `lib/screenshotApi.ts`, `lib/spreadsheetApi.ts`, `lib/extensionCapture.ts` | `fetch` wrappers, response validation, page↔extension bridge. |
-| API | `backend/app/main.py` | App factory, CORS, error envelope, capacity gate, `/api/ad-screenshots`. |
-| Search engine | `backend/app/services/ad_search_service.py` (+ `network_observer.py`, `viewsense_detector.py`, `placement_candidates.js`, `placement_state.js`, `access_detector.py`, `ad_overlay.py`) | Playwright search and verification. |
+| API | `screen_capture_backend/app/main.py` | App factory, CORS, error envelope, capacity gate, `/api/ad-screenshots`. |
+| Search engine | `screen_capture_backend/app/services/ad_search_service.py` (+ `network_observer.py`, `viewsense_detector.py`, `placement_candidates.js`, `placement_state.js`, `access_detector.py`, `ad_overlay.py`) | Playwright search and verification. |
 | Navigation | `page_discovery.py`, `navigation_assistant.py`, `gemini_assistant.py`, `safe_navigation.py`, `public_proxy.py`, `url_safety.py`, `recovery_controller.py` | Link discovery/ranking, guarded navigation, access recovery. |
 | Recording | `recording_service.py` | Playwright screencast → ffmpeg (bundled via `imageio-ffmpeg`) → H.264 MP4. |
 | Extension backend | `extension_capture.py` | Ticket store, `/start` `/check-url` `/access` `/plan` `/progress` `/finish`, evidence validation. |
@@ -143,16 +143,16 @@ flowchart LR
 
 ### Run & configuration
 
-| Service | Port | Start (from `backend/README.md`) |
+| Service | Port | Start (from `screen_capture_backend/README.md`) |
 |---|---|---|
 | Next.js | 3000 | `npm run dev` |
-| FastAPI | 8000 | `backend/.venv/Scripts/python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000` (`backend/README.md:159`) — **one worker only** (`backend/README.md:329`) |
-| MinIO API / console | 9000 / 9001 | `docker compose --env-file .env.minio up -d --build minio` (`backend/README.md:151`); bound to `127.0.0.1` (`compose.yaml:8-10`) |
+| FastAPI | 8000 | `.venv/Scripts/python.exe -m uvicorn app.main:app --app-dir . --host 127.0.0.1 --port 8000` (`screen_capture_backend/README.md:159`) — **one worker only** (`screen_capture_backend/README.md:329`) |
+| MinIO API / console | 9000 / 9001 | `docker compose --env-file .env.minio up -d --build minio` (`screen_capture_backend/README.md:151`); bound to `127.0.0.1` (`compose.yaml:8-10`) |
 
 Frontend env: `NEXT_PUBLIC_BACKEND_URL` (default `http://localhost:8000`, `lib/screenshotApi.ts:15`).
 The extension hard-codes `http://127.0.0.1:8000/api/extension-searches/` (`extension/viewsense-capture/background.js:2`).
 
-Backend settings (`backend/app/config.py`, loaded from `backend/.env`; env var = upper-case name):
+Backend settings (`screen_capture_backend/app/config.py`, loaded from `screen_capture_backend/.env`; env var = upper-case name):
 
 | Setting | Default | Range | Purpose |
 |---|---|---|---|
@@ -249,7 +249,7 @@ Behaviour rules:
 
 **Purpose.** Run the full homepage → articles → categories search in a server-side headless Chrome and return a verified capture.
 
-**Chain:** `SiteChecker.capture()` → `findAndCaptureAd()` (`lib/screenshotApi.ts:152-154`) → `requestPlacement("/api/ad-screenshots", input, 360000)` (`lib/screenshotApi.ts:156-176`) → `POST /api/ad-screenshots` (`backend/app/main.py:172-176`) → `capture_placement()` (`main.py:178-191`) → `AdSearchService.search()` → `PlacementSearch.run()` (`ad_search_service.py:31-33`, `:126`) → `store_ad_result()` (`main.py:133-170`) → MinIO.
+**Chain:** `SiteChecker.capture()` → `findAndCaptureAd()` (`lib/screenshotApi.ts:152-154`) → `requestPlacement("/api/ad-screenshots", input, 360000)` (`lib/screenshotApi.ts:156-176`) → `POST /api/ad-screenshots` (`screen_capture_backend/app/main.py:172-176`) → `capture_placement()` (`main.py:178-191`) → `AdSearchService.search()` → `PlacementSearch.run()` (`ad_search_service.py:31-33`, `:126`) → `store_ad_result()` (`main.py:133-170`) → MinIO.
 
 ![Single search with Playwright](docs/screen-capture/02-playwright-search.svg)
 
@@ -297,7 +297,7 @@ sequenceDiagram
 
 **Client errors** (`lib/screenshotApi.ts:171-181`): timeout → "The search took too long…"; network failure → "Could not reach the screenshot service… port 8000"; non-2xx → backend `error.message`.
 
-**Server-side extension fallback offer (dead code).** `main.py:175` calls `extension_captures.offer(result)`, which would attach `result.extension_retry = {id, token}` when `result["browser_fallback"]["attempted"]` is true (`backend/app/services/extension_capture.py:62-77`). Nothing in `backend/app` ever sets `browser_fallback`, so `extension_retry` / `extension_unavailable_reason` are never returned, and the UI does not read them either.
+**Server-side extension fallback offer (dead code).** `main.py:175` calls `extension_captures.offer(result)`, which would attach `result.extension_retry = {id, token}` when `result["browser_fallback"]["attempted"]` is true (`screen_capture_backend/app/services/extension_capture.py:62-77`). Nothing in `screen_capture_backend/app` ever sets `browser_fallback`, so `extension_retry` / `extension_unavailable_reason` are never returned, and the UI does not read them either.
 
 **Disconnects.** `run_until_disconnect` polls every 0.5 s; if the client goes away it cancels the search, waits ≤10 s, and returns 499 `CLIENT_DISCONNECTED` (`main.py:27-42`).
 
@@ -412,7 +412,7 @@ Key backend rules:
 
 #### Extension-side verification (`background.js`)
 
-- **Frame inspection.** `webNavigation` tracks committed documents per frame (`background.js:124-137`); `collect()` injects `inspector.bundle.js` into up to 30 frames with a 4 s deadline (`background.js:169-231`). The bundle is generated from `inspector-template.js` by the `build_extension_detector.py` script in `backend/scripts`.
+- **Frame inspection.** `webNavigation` tracks committed documents per frame (`background.js:124-137`); `collect()` injects `inspector.bundle.js` into up to 30 frames with a 4 s deadline (`background.js:169-231`). The bundle is generated from `inspector-template.js` by the `build_extension_detector.py` script in `screen_capture_backend/scripts`.
 - **Network match.** `webRequest` records completed 2xx ViewSense requests in the same visit, frame and document (`background.js:249-260`).
 - **Target.** Requires network match + ancestor visibility + identity, visible, unobstructed, media (`background.js:262-273`). Failure reasons are reported (`background.js:277-297`).
 - **Capture.** `chrome.tabs.captureVisibleTab` PNG under a 5 s bound; tab must be active and window focused (`background.js:326-334`). Then re-verifies URL, generation, frame, document, signature and box (`background.js:337-346`).
@@ -430,7 +430,7 @@ Selected with **Screen record (8s)**, alone or with Screenshot. Recording only h
 
 | | Playwright path | Extension path |
 |---|---|---|
-| Capture | Playwright `page.screencast` → WebM, 25 fps, quality 85 (`backend/app/services/recording_service.py:194`) | CDP `Page.startScreencast` JPEG q65, max 1280×800, ~15 fps, ≤150 frames / 12 MB (`extension/viewsense-capture/recording.js:87-119`) |
+| Capture | Playwright `page.screencast` → WebM, 25 fps, quality 85 (`screen_capture_backend/app/services/recording_service.py:194`) | CDP `Page.startScreencast` JPEG q65, max 1280×800, ~15 fps, ≤150 frames / 12 MB (`extension/viewsense-capture/recording.js:87-119`) |
 | Length | ~8.2 s loop (`recording_service.py:200`) | 8.4 s (`recording.js:132-137`) |
 | Motion | Hold 0–1 s, ease ≤70 px over 1–4 s, ease back 4–7 s (`recording_service.py:183-211`) | `executeScript` MAIN-world scroll animation (`recording.js:24-45`) |
 | Live check | Identity/visibility/media/signature every tick; abort on change (`recording_service.py:212-218`) | Re-check every 250 ms (`recording.js:49-56`) |
@@ -613,14 +613,14 @@ flowchart TD
 
 </details>
 
-**Network recognition** (`backend/app/services/network_observer.py`):
+**Network recognition** (`screen_capture_backend/app/services/network_observer.py`):
 
 - Records only URLs containing "viewsense" (case-insensitive), capped at `AD_NETWORK_EVENT_LIMIT` (`:33`).
 - An ad request is a path starting `/api/v1/request/` (`:52`); IDs from `pub_id`/`publisher_id` and `slotid`, digits only (`:43-46`).
 - `cf-mitigated: challenge` marks a record as challenged (`:61-69`).
 - `matching(frame, pub, slot)` = same frame, ad request, same IDs, 2xx, no failure, no challenge (`:77-85`).
 
-**Identity methods, strongest first** (`backend/app/services/placement_candidates.js`):
+**Identity methods, strongest first** (`screen_capture_backend/app/services/placement_candidates.js`):
 
 1. `viewsense_v5_slot_registry` — `window.AdServe` v5, `_state.config.publisherId` equals, slot loaded, `requestUid` set, container connected (`:13-22`).
 2. `viewsense_v5_claimed_wrapper_and_slot_badge` — previous sibling `.adserve-slot`, script has `data-adserve-rendered=1`, badge `data-slot` equals, iframe titled "Advertisement" (`:27-40`).
@@ -628,7 +628,7 @@ flowchart TD
 
 Only loader v5 gets methods 1–2; other loader versions rely on method 3 plus the network check.
 
-**Visibility and rendering** (`backend/app/services/placement_state.js`):
+**Visibility and rendering** (`screen_capture_backend/app/services/placement_state.js`):
 
 - Box ≥ 8×8, no hidden ancestor, cumulative opacity ≥ 0.1 (`:31-38`); ≥ 90 % inside viewport and overflow clips (`:39-46`); ≥ 4 of 5 hit-test points inside the node (`:47-52`).
 - Media (`:57-70`): image complete with natural size ≥ 8; video `readyState ≥ 2`; SVG with a shape child; canvas with a non-transparent pixel. If the wrapper has no media, iframe content is checked up to depth 3 (`viewsense_detector.py:47-54`, `:95-105`), and each owner iframe must be fully inside the viewport (`viewsense_detector.py:27-33`).
@@ -671,13 +671,13 @@ flowchart TD
 
 </details>
 
-**Discovery** (`backend/app/services/page_discovery.py`):
+**Discovery** (`screen_capture_backend/app/services/page_discovery.py`):
 
 - Same publisher = http(s), no userinfo, host equal after stripping `www.`, same port. **Subdomains are different publishers** (`:46`).
 - Excluded: login, signup, account, contact, about, privacy, terms, search, logout, subscribe (+2 Bengali words) by substring in path or text (`:60`), and file links (`:71`).
 - Scores: nav link → category 6; article/headline/card → article 6/5/4; long path + text ≥ 20 chars → article 2; short text → category 1; else unknown 0 (`:75-85`). Cap 60 (`:92-97`).
 
-**Gemini ranking** (`backend/app/services/gemini_assistant.py`):
+**Gemini ranking** (`screen_capture_backend/app/services/gemini_assistant.py`):
 
 - One `models.get` check + one `generate_content` with a strict JSON schema (`:48-51`); output ≤ 3000 tokens; prompt says page text is untrusted (`:55`).
 - Sends candidate IDs, redacted URLs, anchor text (≤ 180 chars) and hints. No HTML, cookies or screenshots (`:34`).
@@ -689,9 +689,9 @@ flowchart TD
 - `SafeNavigator` pauses **every** request with CDP `Fetch.enable` (`safe_navigation.py:28-58`): `validate_public_url` per request; a main-frame request off the publisher host → `DESTINATION_BLOCKED`. WebSockets closed, cache disabled. `goto(domcontentloaded)` with 15 s timeout (`:66-87`).
 - `PublicNetworkProxy` — a per-search loopback HTTP/CONNECT proxy that resolves each destination, rejects non-global IPs, and **connects to the checked IP** (no second DNS lookup), which closes DNS rebinding for this path (`public_proxy.py:14-55`).
 
-**Access classification** (`backend/app/services/access_detector.py:38-80`), first match wins: 429 → `rate_limited`; `cf-mitigated: challenge` or interstitial → `challenge`; 401 → `authentication_required`; 403 → `access_denied`; 5xx → `transient_error`; access-denied interstitial; password form → `authentication_required`; consent banner → `consent_required`; usable publisher content → `accessible`; else `unknown`. **Consent is never clicked** (`:78`).
+**Access classification** (`screen_capture_backend/app/services/access_detector.py:38-80`), first match wins: 429 → `rate_limited`; `cf-mitigated: challenge` or interstitial → `challenge`; 401 → `authentication_required`; 403 → `access_denied`; 5xx → `transient_error`; access-denied interstitial; password form → `authentication_required`; consent banner → `consent_required`; usable publisher content → `accessible`; else `unknown`. **Consent is never clicked** (`:78`).
 
-**Recovery** (`backend/app/services/recovery_controller.py`):
+**Recovery** (`screen_capture_backend/app/services/recovery_controller.py`):
 
 | State | Action |
 |---|---|
@@ -765,7 +765,7 @@ flowchart LR
 
 </details>
 
-**URL safety** (`backend/app/services/url_safety.py`): only http/https; host required; no userinfo, whitespace or backslash; `localhost`, `*.localhost`, `*.local`, `*.internal` blocked by name (`:23`); IPv4-mapped IPv6 unwrapped, any non-global or multicast address rejected (`:28`); hostnames resolved with `getaddrinfo` (5 s) and **every** address must pass (`:36-46`).
+**URL safety** (`screen_capture_backend/app/services/url_safety.py`): only http/https; host required; no userinfo, whitespace or backslash; `localhost`, `*.localhost`, `*.local`, `*.internal` blocked by name (`:23`); IPv4-mapped IPv6 unwrapped, any non-global or multicast address rejected (`:28`); hostnames resolved with `getaddrinfo` (5 s) and **every** address must pass (`:36-46`).
 
 **Capacity.** A single integer counter, checked and incremented with no `await` in between (`main.py:180-182`). Default 1. It gates only server-side browser work (`/api/screenshots`, `/api/ad-screenshots`, Playwright batch items). **Extension searches bypass it** — they are limited only by the 32-ticket cap (`extension_capture.py:85`) and the extension's one-job-at-a-time rule (`background.js:65`), so an extension search and a Playwright search can run together. Spreadsheet uploads have their own single-flight flag (`spreadsheet_capture.py:109-131`). All job state is in process memory (`main.py:49`, `extension_capture.py:60`) — run one uvicorn worker.
 
@@ -866,7 +866,7 @@ cd backend; .\.venv\Scripts\python.exe -m unittest discover -s tests -p 'test_*.
 
 **Manual integration checks** (need live services): `tests/ad_integration_check.py`, `tests/extension_integration_check.py` (`--recording`, `--spreadsheet`), `tests/spreadsheet_playwright_check.py`, `tests/recording_ui_check.py`, `tests/ui_check.py`, `tests/integration_check.py`, `tests/extension_live_diagnostic.py`.
 
-**Scripts** (`backend/scripts/`): `build_extension_detector.py` regenerates `inspector.bundle.js` — run it after editing `inspector-template.js` or `placement_*.js`. The `cdp_*`, `extension_screenshot_diagnostic.py`, `inspect_extension_job.py` and `publisher_ad_diagnostic.py` scripts are local experiments that open Chrome remote-debugging ports.
+**Scripts** (`screen_capture_backend/scripts/`): `build_extension_detector.py` regenerates `inspector.bundle.js` — run it after editing `inspector-template.js` or `placement_*.js`. The `cdp_*`, `extension_screenshot_diagnostic.py`, `inspect_extension_job.py` and `publisher_ad_diagnostic.py` scripts are local experiments that open Chrome remote-debugging ports.
 
 **Runtime diagnostics.** `SearchTrace` logs up to 200 redacted events per search to `uvicorn.error.placement` (`search_trace.py:13-37`); they are not returned to the client. `BROWSER_DIAGNOSTICS=true` logs browser version, UA and client hints (`browser_diagnostics.py:18-43`).
 
@@ -880,21 +880,21 @@ Severity is the effect on the operator **in the default deployment** (API on `12
 
 | # | Area | Location | Finding | Suggested fix |
 |---|---|---|---|---|
-| H1 | In-page verification | `extension/viewsense-capture/background.js:27`, `:194-198`, `:208`; `inspector-template.js:5-20`; `backend/app/services/viewsense_detector.py:44` | Detection runs in the page's **MAIN world** on both paths. On the extension path, `window.__viewSenseExtension` is a writable page global injected once per document, so publisher JS can replace `inspect()` outright, and any child frame can post a forged `viewsense-frame-map` message. The Playwright path evaluates `placement_state.js` and reads `window.AdServe` in the same page context. A hostile or buggy page that also fires a matching ViewSense request can make a fake or hidden element report "identity, visible, media loaded". Proof integrity is the product's main promise. | Run extension detection in the `ISOLATED` world. Use Playwright isolated worlds or CDP. Cross-check geometry with trusted sources (CDP `DOM.getBoxModel`, the screenshot itself). |
-| H3 | Self-reported extension evidence | `backend/app/services/extension_capture.py:121-125`, `:232-270` | The backend accepts the extension's evidence as given. `/finish` checks only that the JSON is internally consistent, then sets `identity_match`, `viewsense_network_seen` and `rendered_element_verified` to `true` itself (`:266-270`). Anyone who can reach `:8000` can call `POST /api/extension-searches` (no auth), then `/start`, then `/finish` with a made-up network record and any valid PNG, and it is stored as a verified `found`. | Authenticate the extension: an extension-held key, or a ticket bound to the extension origin. Label extension captures as "client-attested" in the UI. |
+| H1 | In-page verification | `extension/viewsense-capture/background.js:27`, `:194-198`, `:208`; `inspector-template.js:5-20`; `screen_capture_backend/app/services/viewsense_detector.py:44` | Detection runs in the page's **MAIN world** on both paths. On the extension path, `window.__viewSenseExtension` is a writable page global injected once per document, so publisher JS can replace `inspect()` outright, and any child frame can post a forged `viewsense-frame-map` message. The Playwright path evaluates `placement_state.js` and reads `window.AdServe` in the same page context. A hostile or buggy page that also fires a matching ViewSense request can make a fake or hidden element report "identity, visible, media loaded". Proof integrity is the product's main promise. | Run extension detection in the `ISOLATED` world. Use Playwright isolated worlds or CDP. Cross-check geometry with trusted sources (CDP `DOM.getBoxModel`, the screenshot itself). |
+| H3 | Self-reported extension evidence | `screen_capture_backend/app/services/extension_capture.py:121-125`, `:232-270` | The backend accepts the extension's evidence as given. `/finish` checks only that the JSON is internally consistent, then sets `identity_match`, `viewsense_network_seen` and `rendered_element_verified` to `true` itself (`:266-270`). Anyone who can reach `:8000` can call `POST /api/extension-searches` (no auth), then `/start`, then `/finish` with a made-up network record and any valid PNG, and it is stored as a verified `found`. | Authenticate the extension: an extension-held key, or a ticket bound to the extension origin. Label extension captures as "client-attested" in the UI. |
 | H2 | Documentation | `AGENTS.md:107-113` vs `components/SiteChecker.tsx:4-5` | AGENTS.md (the agent instructions file) still says the client calls `POST /api/sites/check` with concurrency 2 and auto-saves batches. The live UI never calls those routes. Any agent following it will edit the wrong stack. | Rewrite the Site Checks section of AGENTS.md around FastAPI, the extension and the batch flow, and mark the legacy stack as legacy. |
 
 ### Medium
 
 | # | Area | Location | Finding | Suggested fix |
 |---|---|---|---|---|
-| M1 | Plain screenshot SSRF | `backend/app/services/screenshot_service.py:80-81` | `/api/screenshots` validates DNS, then `route.fetch` resolves again with no IP pinning, so DNS rebinding can reach internal hosts. Not used by `/sites`, but served by the same unauthenticated API. Becomes High if the API is exposed. | Send this path through `PublicNetworkProxy`, as the ad search does, or remove the endpoint. |
-| M2 | Concurrency | `backend/app/main.py:36` with `:190-191` | After a client disconnect, the slot is released after a 10 s wait even if the cancelled search is still tearing down. A new search can start while the old browser context is alive, so `MAX_CONCURRENT_CAPTURES=1` is not strictly enforced. | Release the slot from the task's own `finally` (e.g. a done-callback) instead of after the wait. |
-| M3 | Storage growth | `backend/app/services/storage_service.py:67-76` (no delete anywhere) | PNG/MP4 objects are never deleted and the bucket has no lifecycle rule, so the `minio_data` volume grows without bound. | Add a MinIO lifecycle expiry or a cleanup job. Document the retention period. |
-| M4 | Storage credentials | `backend/.env.example:5-6`, `.env.minio.example:1-2` | The app's MinIO access key is the **root** user, so a leaked `backend/.env` grants full MinIO admin. | Create a scoped MinIO user with read/write on the `screenshots` bucket only. |
+| M1 | Plain screenshot SSRF | `screen_capture_backend/app/services/screenshot_service.py:80-81` | `/api/screenshots` validates DNS, then `route.fetch` resolves again with no IP pinning, so DNS rebinding can reach internal hosts. Not used by `/sites`, but served by the same unauthenticated API. Becomes High if the API is exposed. | Send this path through `PublicNetworkProxy`, as the ad search does, or remove the endpoint. |
+| M2 | Concurrency | `screen_capture_backend/app/main.py:36` with `:190-191` | After a client disconnect, the slot is released after a 10 s wait even if the cancelled search is still tearing down. A new search can start while the old browser context is alive, so `MAX_CONCURRENT_CAPTURES=1` is not strictly enforced. | Release the slot from the task's own `finally` (e.g. a done-callback) instead of after the wait. |
+| M3 | Storage growth | `screen_capture_backend/app/services/storage_service.py:67-76` (no delete anywhere) | PNG/MP4 objects are never deleted and the bucket has no lifecycle rule, so the `minio_data` volume grows without bound. | Add a MinIO lifecycle expiry or a cleanup job. Document the retention period. |
+| M4 | Storage credentials | `screen_capture_backend/.env.example:5-6`, `.env.minio.example:1-2` | The app's MinIO access key is the **root** user, so a leaked `screen_capture_backend/.env` grants full MinIO admin. | Create a scoped MinIO user with read/write on the `screenshots` bucket only. |
 | M5 | No auth / rate limits | `main.py:102-104`, `:172`; `extension_capture.py:121-125`; `spreadsheet_capture.py:107` | Anything that can reach `:8000` can start searches, fill the 32-ticket or 16-batch caps, or spend Gemini quota. Fine on loopback, unsafe if `APP_HOST` changes. | Add a shared secret or session check, and rate limits per client. |
 | M6 | State lost on restart | `extension_capture.py:57-60`, `spreadsheet_capture.py:30-31` | Tickets, batches and object names are in memory only. A backend restart loses batches, and their already-stored files become unreachable from the UI. | Persist job metadata (SQLite or Redis) or document the limitation clearly. |
-| M7 | Coverage reporting | `backend/app/services/ad_search_service.py:220`, `:227` | `coverage_complete` is true even when candidates were cut by the 3-article / 2-category limits. A `not_found` with `coverage_complete: true` can hide a placement in article #5. `stage_summary` does carry `candidates_discovered` next to `attempt_count` (`:244-246`), but the top-level flag and the summary text read as "fully covered". | Set `coverage_complete=false` (or a separate `truncated` flag) when candidates exceed the limits, and say so in `summary`. |
+| M7 | Coverage reporting | `screen_capture_backend/app/services/ad_search_service.py:220`, `:227` | `coverage_complete` is true even when candidates were cut by the 3-article / 2-category limits. A `not_found` with `coverage_complete: true` can hide a placement in article #5. `stage_summary` does carry `candidates_discovered` next to `attempt_count` (`:244-246`), but the top-level flag and the summary text read as "fully covered". | Set `coverage_complete=false` (or a separate `truncated` flag) when candidates exceed the limits, and say so in `summary`. |
 | M10 | Extension UX | `components/SiteChecker.tsx:39`, `lib/extensionCapture.ts:13` | If the `start` acknowledgement takes over 4 s, the user sees "Install or reload the extension…" while the job may already be running. The first job's result is orphaned, because nothing polls it. A retry is rejected with "already running" (`background.js:65`) until the first job ends. The single path has no `/abandon` equivalent. | Poll the ticket once before showing the error, and surface the running job instead of an install error. |
 | M12 | Polling ceiling | `components/SiteChecker.tsx:40-48`, `lib/useSpreadsheetCapture.ts` (`run()` polling loops) | The single-search loop is 200 × (1 s + up to 10 s GET), about 37 min. The batch loops are 220 × (1 s + up to 15 s GET, `lib/spreadsheetApi.ts:37`), about 59 min. None are cancelled on unmount. | Use a wall-clock deadline and an `AbortController` tied to component lifetime. |
 | M13 | Extension permissions | `extension/viewsense-capture/manifest.json:7`, `:9` | `debugger` + `<all_urls>` + `webRequest` + `scripting` is a large blast radius if the extension or its update path is compromised. | Use `optional_permissions` and request `debugger` only when recording. Narrow host permissions where possible. |
@@ -917,25 +917,25 @@ Severity is the effect on the operator **in the default deployment** (API on `12
 | L12 | Network cap | `network_observer.py:33` | The 120-record cap counts every "viewsense" URL (beacons included), so the actual ad request can be dropped on chatty pages. |
 | L13 | Leaked contexts | `ad_search_service.py:205`, `cleanup.py:14-18` | If the 3 s context close times out it is abandoned, not force-closed. Contexts can accumulate in the shared browser. |
 | L14 | Dead code | `safe_navigation.py:16`, `:21`; `recovery_controller.py:135-137`; `recovery_schemas.py:33`; `ad_search_service.py:236-237`; `chrome_search_session.py` | `redirect` never set; `navigation_error` write-only; `recommended_action` ignored; unreachable branch; attached-Chrome module only used by scripts. |
-| L15 | Diagnostics scripts | `backend/scripts/cdp_access_diagnostic.py:90-91`, `backend/tests/extension_live_diagnostic.py:72-73` | They open unauthenticated Chrome remote-debugging ports, and one can reuse a persistent profile. |
+| L15 | Diagnostics scripts | `screen_capture_backend/scripts/cdp_access_diagnostic.py:90-91`, `screen_capture_backend/tests/extension_live_diagnostic.py:72-73` | They open unauthenticated Chrome remote-debugging ports, and one can reuse a persistent profile. |
 | L16 | Error copy | `lib/screenshotApi.ts:28`, `:175`; `main.py:80-84` | "port 8000" is hard-coded despite `NEXT_PUBLIC_BACKEND_URL`. The 422 message always mentions URL and placement IDs, even for batch bodies. |
 | L17 | Download names | `components/SpreadsheetCapture.tsx:40` | Duplicate workbook rows produce identical download filenames. |
 | L18 | Unread response | `lib/spreadsheetApi.ts:20`, `lib/screenshotApi.ts:53-58`, `:147` | `response.json()` is unguarded, so a non-JSON 5xx shows "Unexpected token '<'". |
-| L19 | Rendering check | `backend/app/services/placement_state.js:70` | Any SVG with a shape child counts as loaded media. Abusing this needs a 2xx matching ad request plus a visible SVG ≥ 8×8 other than the badge. No observed case; it is a weak signal to harden. |
-| L20 | Tall nested ads | `backend/app/services/viewsense_detector.py:30`, `:73-75` vs `placement_state.js:46` | Nested owner iframes must be fully inside the 900 px viewport, while the wrapper rule is 90 %. Ads about 900–1000 px tall inside nested frames end up `obstructed`. Taller ads fail the wrapper rule anyway. |
+| L19 | Rendering check | `screen_capture_backend/app/services/placement_state.js:70` | Any SVG with a shape child counts as loaded media. Abusing this needs a 2xx matching ad request plus a visible SVG ≥ 8×8 other than the badge. No observed case; it is a weak signal to harden. |
+| L20 | Tall nested ads | `screen_capture_backend/app/services/viewsense_detector.py:30`, `:73-75` vs `placement_state.js:46` | Nested owner iframes must be fully inside the 900 px viewport, while the wrapper rule is 90 %. Ads about 900–1000 px tall inside nested frames end up `obstructed`. Taller ads fail the wrapper rule anyway. |
 | L21 | Redundant client check | `components/SiteChecker.tsx:43-44`, `lib/screenshotApi.ts:141-150` | Extension results skip the client evidence check used for Playwright. It adds no integrity, because the backend sets those flags itself (see H3), but it is inconsistent. |
-| L22 | Dead fallback offer | `backend/app/services/extension_capture.py:62-77`, `main.py:175` | `offer()` depends on `browser_fallback`, which is never set, so the `extension_retry` / `extension_unavailable_reason` path is dead. |
-| L23 | Attempt truncation | `backend/app/services/extension_capture.py:222` | Extension `/finish` keeps at most 6 attempts. That is enough for the default 1+3+2 pages, but raising `AD_MAX_*` silently drops attempt history. |
+| L22 | Dead fallback offer | `screen_capture_backend/app/services/extension_capture.py:62-77`, `main.py:175` | `offer()` depends on `browser_fallback`, which is never set, so the `extension_retry` / `extension_unavailable_reason` path is dead. |
+| L23 | Attempt truncation | `screen_capture_backend/app/services/extension_capture.py:222` | Extension `/finish` keeps at most 6 attempts. That is enough for the default 1+3+2 pages, but raising `AD_MAX_*` silently drops attempt history. |
 
 ### Documentation drift
 
 | Doc claim | Code reality |
 |---|---|
-| `README.md:71`, `backend/README.md:47`: "extension version 1.3.0" | `manifest.json:4` is **1.4.0** |
+| `README.md:71`, `screen_capture_backend/README.md:47`: "extension version 1.3.0" | `manifest.json:4` is **1.4.0** |
 | `extension/viewsense-capture/README.md:82-84` lists permissions as activeTab/all_urls/scripting/webRequest | `manifest.json:7` also has `debugger, tabs, webNavigation, declarativeNetRequest` |
 | `AGENTS.md:16-19`, `:107-113`: Site Checks = `lib/siteRunner.ts` + `/api/sites/*` | Live `/sites` uses FastAPI + extension (`components/SiteChecker.tsx:4-5`) |
-| `backend/README.md:387`, `:430`: "59 backend tests passed" | 202 test functions in 15 modules |
-| `backend/RECOVERY.md:14`: rate limiting stops navigation | `recovery_controller.py:97-110` reloads a 429 page once before stopping |
+| `screen_capture_backend/README.md:387`, `:430`: "59 backend tests passed" | 202 test functions in 15 modules |
+| `screen_capture_backend/RECOVERY.md:14`: rate limiting stops navigation | `recovery_controller.py:97-110` reloads a 429 page once before stopping |
 | Extension README: "eight-second MP4" | Extension records 8.4 s and the backend trims to 8 s; the backend accepts 8–12 s of frames (`recording_service.py:65`) |
 
 ---

@@ -1,3 +1,9 @@
+# Full stack: MinIO + Redis + FastAPI backend + Next.js frontend.
+# Expects the sibling repositories side by side:
+#   ../screen_capture_backend   (FastAPI; needs its own .env, e.g. GEMINI_API_KEY)
+#   ../extension                (Chrome extension; loaded in your own Chrome, see its README)
+# Start:  docker compose --env-file .env.minio up -d --build
+# Open:   http://localhost:3000/sites
 services:
   minio:
     build:
@@ -15,5 +21,53 @@ services:
       - minio_data:/data
     command: server /data --console-address ":9001"
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+
+  backend:
+    build:
+      context: ../screen_capture_backend
+    image: ad-tester-backend:local
+    restart: unless-stopped
+    depends_on:
+      - minio
+    env_file:
+      - ../screen_capture_backend/.env
+    environment:
+      # Override host-only values from .env for the container network.
+      APP_HOST: 0.0.0.0
+      CORS_ORIGINS: ${APP_ORIGIN:-http://localhost:3000}
+      MINIO_ENDPOINT: minio:9000
+      # Signed links are opened by the browser, so they must use a host-reachable address.
+      MINIO_PUBLIC_ENDPOINT: ${MINIO_PUBLIC_ENDPOINT:-localhost:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      BROWSER_CHANNEL: chromium
+      BROWSER_HEADLESS: "true"
+    ports:
+      - "127.0.0.1:8000:8000"
+    shm_size: "1gb"
+
+  frontend:
+    build:
+      context: .
+      args:
+        # Used by the user's browser, so it is the published host port, not the service name.
+        NEXT_PUBLIC_BACKEND_URL: ${PUBLIC_BACKEND_URL:-http://localhost:8000}
+    image: ad-tester-frontend:local
+    restart: unless-stopped
+    depends_on:
+      - backend
+      - redis
+    environment:
+      REDIS_URL: redis://redis:6379
+    ports:
+      - "127.0.0.1:3000:3000"
+    shm_size: "1gb"
+
 volumes:
   minio_data:
+  redis_data:

@@ -2,7 +2,7 @@
 
 Two tools: **Ad Tag Taster** at `/` and **Placement Capture** at `/sites`.
 The screenshot prototype uses Windows-hosted Next.js and FastAPI with MinIO in Docker.
-See [Windows screenshot setup](backend/README.md) for exact startup commands,
+See [Windows screenshot setup](../screen_capture_backend/README.md) for exact startup commands,
 environment variables, tests and limitations. The original ad-tag workflow is preserved.
 
 ## Stack
@@ -58,7 +58,7 @@ attributable ViewSense network evidence and a visibly rendered associated creati
 Clean 1440 x 900 PNGs are stored privately in MinIO with signed preview/download links.
 Optional server-side Gemini link ranking falls back to deterministic discovery.
 
-See [backend/README.md](backend/README.md) for Windows startup commands, replacement
+See [screen_capture_backend/README.md](../screen_capture_backend/README.md) for Windows startup commands, replacement
 Gemini key setup, model selection, search limits, verification and known limitations.
 The plain FastAPI `/api/screenshots` endpoint and Ad Tag Taster are preserved.
 The same form accepts an XLSX in the upload box on the right. Gemini extracts its
