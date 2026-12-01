@@ -12,7 +12,7 @@ export type ScreenshotResult = {
   expires_at: string;
 };
 
-const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
+export const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
 
 export async function captureScreenshot(url: string): Promise<ScreenshotResult> {
   let response: Response;
@@ -43,11 +43,16 @@ export async function captureScreenshot(url: string): Promise<ScreenshotResult> 
 
 export type CaptureOptions = { capture_screenshot: boolean; capture_recording: boolean };
 
+// Publisher ID and Slot ID are optional as a pair. When both are omitted the
+// backend captures the URL only (capture_mode "page_only"), with no ad matching.
 export type AdSearchRequest = Partial<CaptureOptions> & {
   url: string;
-  publisher_id: string;
-  slot_id: string;
+  publisher_id?: string;
+  slot_id?: string;
+  keyword?: string;
   method?: "auto" | "playwright";
+  // 32 hex characters. Lets the page follow the Playwright browser over the preview stream.
+  preview_id?: string;
 };
 
 export async function createExtensionSearch(input: AdSearchRequest): Promise<{ id: string; token: string }> {
@@ -115,10 +120,14 @@ export type AdSearchResult = {
   summary?: string;
   cleanup_reason?: string;
   status: "found" | "not_found" | "target_unverified" | "blocked" | "budget_exhausted" | "incomplete";
+  // "page_only" for URL-only captures, which have no publisher, slot or placement evidence.
+  capture_mode?: "placement" | "page_only";
+  // Present on Playwright results. Reports whether a verified bot identity (Web Bot Auth) was tried.
+  web_bot_auth?: { attempted: boolean; succeeded: boolean; reason: string };
   requested_url: string;
-  homepage_url: string;
-  publisher_id: string;
-  slot_id: string;
+  homepage_url: string | null;
+  publisher_id: string | null;
+  slot_id: string | null;
   found_page_type: "home" | "article" | "category" | "unknown" | null;
   final_url: string | null;
   captured_at: string | null;
@@ -188,9 +197,11 @@ async function requestPlacement(
 
   const hasMedia = (body.screenshot?.preview_url && body.screenshot?.download_url) ||
     (body.recording?.preview_url && body.recording?.download_url);
-  if (body.status === "found" && (!hasMedia ||
-      !body.evidence?.identity_match || !body.evidence?.viewsense_network_seen ||
-      !body.evidence?.rendered_element_verified)) {
+  // URL-only (page_only) captures have no placement evidence by design.
+  const pageOnly = body.capture_mode === "page_only";
+  if (body.status === "found" && (!hasMedia || (!pageOnly &&
+      (!body.evidence?.identity_match || !body.evidence?.viewsense_network_seen ||
+      !body.evidence?.rendered_element_verified)))) {
     throw new Error("The service did not return verified placement evidence.");
   }
 

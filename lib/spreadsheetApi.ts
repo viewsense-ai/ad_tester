@@ -1,6 +1,8 @@
-import type { AdSearchResult } from "@/lib/screenshotApi";
+import type { AdSearchResult, CaptureOptions } from "@/lib/screenshotApi";
 
 export type BatchTicket = { id: string; token: string };
+// Body of POST /items/{index}/run. preview_id is set only for Playwright runs with a live preview.
+export type BatchRunRequest = CaptureOptions & { method: "extension" | "playwright"; preview_id?: string };
 export type BatchItem = {
   index: number;
   url: string;

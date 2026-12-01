@@ -5,10 +5,13 @@ import { contactCaptureExtension } from "@/lib/extensionCapture";
 import type { CaptureOptions } from "@/lib/screenshotApi";
 import {
   batchRequest, downloadBatchFile, extractSpreadsheet,
-  type BatchTicket, type SpreadsheetBatch,
+  type BatchRunRequest, type BatchTicket, type SpreadsheetBatch,
 } from "@/lib/spreadsheetApi";
 
 const pause = (milliseconds: number) => new Promise(resolve => window.setTimeout(resolve, milliseconds));
+
+// Live preview hooks supplied by the page. start() opens one stream for the whole run and returns its id.
+export type BatchPreview = { start: () => string; site: (url: string) => void; stop: () => void };
 
 export function useSpreadsheetCapture(disabled: boolean) {
   const [batch, setBatch] = useState<SpreadsheetBatch | null>(null);
@@ -52,11 +55,12 @@ export function useSpreadsheetCapture(disabled: boolean) {
     }
   }
 
-  async function run(method: "extension" | "playwright", options: CaptureOptions) {
+  async function run(method: "extension" | "playwright", options: CaptureOptions, preview?: BatchPreview) {
     if (!ticket || !batch || disabled || locked.current) return;
     setWorking(true);
     setRunning(true);
     setError("");
+    let previewId: string | undefined;
     try {
       let extensionMultiTarget = false;
       if (method === "extension") {
@@ -64,6 +68,9 @@ export function useSpreadsheetCapture(disabled: boolean) {
         extensionMultiTarget = extension.multi_target === true;
         if (options.capture_recording && (!extension.automatic_recording || extension.recording_duration_seconds !== 8)) throw new Error("Reload the ViewSense extension in chrome://extensions, and refresh this page to enable eight-second MP4 recording.");
       }
+      // One preview id for the whole Playwright run, opened before the first item is sent.
+      if (method === "playwright") previewId = preview?.start();
+      const runBody: BatchRunRequest = { method, ...options, ...(previewId ? { preview_id: previewId } : {}) };
       let current: SpreadsheetBatch = await batchRequest(ticket);
       // A lost HTTP acknowledgement must not start a second search for the same placement.
       for (let poll = 0; current.items.some(item => item.state === "running") && poll < 220; poll++) {
@@ -91,7 +98,8 @@ export function useSpreadsheetCapture(disabled: boolean) {
         setBatch({ ...current, items: current.items.map(item => inGroup(item) ? {
           ...item, state: "running", message: "Searching homepage, articles, then categories...",
         } : item) });
-        const runPromise = batchRequest(ticket, `/items/${placement.index}/run`, { method, ...options });
+        if (previewId) preview?.site(placement.url);
+        const runPromise = batchRequest(ticket, `/items/${placement.index}/run`, runBody);
         if (method === "playwright") {
           // The request blocks until the shared search ends; show rows as the server completes them.
           let settled = false;
@@ -144,6 +152,7 @@ export function useSpreadsheetCapture(disabled: boolean) {
       setError(error instanceof Error ? error.message : "The batch could not continue.");
       try { setBatch(await batchRequest(ticket)); } catch { /* Keep the successful results already displayed. */ }
     } finally {
+      if (previewId) preview?.stop();
       setWorking(false);
       setRunning(false);
     }

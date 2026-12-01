@@ -49,6 +49,9 @@ services:
       BROWSER_HEADLESS: "true"
     ports:
       - "127.0.0.1:8000:8000"
+    volumes:
+      # Optional Web Bot Auth key (see backend docs/WEB_BOT_AUTH.md); empty folder is fine.
+      - ../screen_capture_backend/secrets:/srv/secrets:ro
     shm_size: "1gb"
 
   frontend:
