@@ -41,7 +41,14 @@ export async function captureScreenshot(url: string): Promise<ScreenshotResult> 
   return body as ScreenshotResult;
 }
 
-export type CaptureOptions = { capture_screenshot: boolean; capture_recording: boolean };
+// Verification checks. Each defaults to on in the UI; a check is turned off only for exceptional failures.
+export type VerifyOptions = {
+  verify_identity?: boolean;
+  verify_visibility?: boolean;
+  verify_creative?: boolean;
+};
+
+export type CaptureOptions = { capture_screenshot: boolean; capture_recording: boolean } & VerifyOptions;
 
 // Publisher ID and Slot ID are optional as a pair. When both are omitted the
 // backend captures the URL only (capture_mode "page_only"), with no ad matching.
@@ -124,6 +131,8 @@ export type AdSearchResult = {
   capture_mode?: "placement" | "page_only";
   // Present on Playwright results. Reports whether a verified bot identity (Web Bot Auth) was tried.
   web_bot_auth?: { attempted: boolean; succeeded: boolean; reason: string };
+  // Which verification checks ran, and the names of any checks the user turned off.
+  verification?: { identity: boolean; visible: boolean; creative: boolean; relaxed: string[] };
   requested_url: string;
   homepage_url: string | null;
   publisher_id: string | null;

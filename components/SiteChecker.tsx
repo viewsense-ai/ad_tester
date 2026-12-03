@@ -25,6 +25,10 @@ export default function SiteChecker() {
   const [extensionRunning, setExtensionRunning] = useState(false);
   const [captureScreenshot, setCaptureScreenshot] = useState(true);
   const [captureRecording, setCaptureRecording] = useState(false);
+  // Verification checks default to on and are not persisted; turning one off relaxes that check.
+  const [verifyIdentity, setVerifyIdentity] = useState(true);
+  const [verifyVisibility, setVerifyVisibility] = useState(true);
+  const [verifyCreative, setVerifyCreative] = useState(true);
   const spreadsheet = useSpreadsheetCapture(running || extensionRunning);
   const batchRunning = spreadsheet.busy;
   const [extensionMessage, setExtensionMessage] = useState("");
@@ -112,7 +116,13 @@ export default function SiteChecker() {
     const selected = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") || "playwright";
     const method = selected === "extension" ? "extension" : "playwright";
     if (!captureScreenshot && !captureRecording) return;
-    const options = { capture_screenshot: captureScreenshot, capture_recording: captureRecording };
+    const options = {
+      capture_screenshot: captureScreenshot,
+      capture_recording: captureRecording,
+      verify_identity: verifyIdentity,
+      verify_visibility: verifyVisibility,
+      verify_creative: verifyCreative,
+    };
     resetPreview();
 
     if (spreadsheet.batch) {
@@ -235,6 +245,13 @@ export default function SiteChecker() {
                 <input type="checkbox" aria-label="Screenshot" checked={captureScreenshot} onChange={event => setCaptureScreenshot(event.target.checked)} disabled={running || extensionRunning || batchRunning} /></label>
               <label className="capture-output-choice"><CaptureIcon name="video" /><span><strong>Screen record (8s)</strong><small>MP4 video</small></span>
                 <input type="checkbox" aria-label="Screen record (8s)" checked={captureRecording} onChange={event => setCaptureRecording(event.target.checked)} disabled={running || extensionRunning || batchRunning} /></label>
+            </div>
+            <div className="capture-verify-options">
+              <p className="capture-verify-title">Verification checks</p>
+              <label className="capture-verify-choice"><input type="checkbox" aria-label="Exact placement (Publisher/Slot ID)" checked={verifyIdentity} onChange={event => setVerifyIdentity(event.target.checked)} disabled={running || extensionRunning || batchRunning} /><span>Exact placement (Publisher/Slot ID)</span></label>
+              <label className="capture-verify-choice"><input type="checkbox" aria-label="Visible on screen" checked={verifyVisibility} onChange={event => setVerifyVisibility(event.target.checked)} disabled={running || extensionRunning || batchRunning} /><span>Visible on screen</span></label>
+              <label className="capture-verify-choice"><input type="checkbox" aria-label="Creative loaded" checked={verifyCreative} onChange={event => setVerifyCreative(event.target.checked)} disabled={running || extensionRunning || batchRunning} /><span>Creative loaded</span></label>
+              <p className="capture-helper">Turn a check off only if it fails on a page where you can see the ad. Results captured with a check off are marked as not fully verified.</p>
             </div>
             {/* Only shown once a Playwright search has been started; extension searches never show it. */}
             {preview.phase !== "idle" && <LivePreview view={preview} />}

@@ -155,6 +155,12 @@ body {
 .capture-output-choice strong { display: block; font-size: 11px; font-weight: 500; }
 .capture-output-choice small { display: block; font-size: 10px; color: #8ca0b5; margin-top: 3px; }
 .capture-output-choice input { accent-color: #34bdd7; width: 14px; height: 14px; flex-shrink: 0; }
+.capture-verify-options { display: grid; gap: 8px; margin-top: 12px; padding: 12px; background: #121922; border: 1px solid #303c4b; border-radius: 10px; }
+.capture-verify-title { font-size: 11px; color: #8ca3ba; }
+.capture-verify-choice { display: flex; align-items: center; gap: 8px; font-size: 11px; cursor: pointer; }
+.capture-verify-choice input { accent-color: #34bdd7; width: 14px; height: 14px; flex-shrink: 0; }
+.capture-verify-choice:has(input:disabled) { opacity: .55; cursor: default; }
+.capture-verify-options .capture-helper { margin-top: 2px; }
 .capture-form-footer { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 20px 26px; background: #0e151d; border-top: 1px solid var(--capture-line); }
 .capture-search-actions { display: flex; flex-wrap: wrap; gap: 12px; }
 .capture-button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; border: 1px solid transparent; border-radius: 9px; padding: 12px 16px; min-height: 43px; font-size: 12px; font-weight: 600; text-decoration: none; line-height: 1.3; }

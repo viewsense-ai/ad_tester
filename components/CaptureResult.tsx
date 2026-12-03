@@ -34,6 +34,7 @@ export default function CaptureResult({ result, batch = false, downloading, onDo
   const webBotAuth = result.web_bot_auth?.attempted ? result.web_bot_auth : null;
   // Blocked, but no signed retry happened (e.g. Web Bot Auth is not enabled): say so plainly.
   const webBotAuthSkipped = !webBotAuth && result.status !== "found" && result.web_bot_auth?.reason ? result.web_bot_auth.reason : null;
+  const relaxedChecks = result.verification?.relaxed?.length ? result.verification.relaxed : [];
 
   return (
     <section aria-label={batch ? `Placement ${result.publisher_id}/${result.slot_id} result` : pageOnly ? "Page capture result" : "Placement search result"} className="capture-result">
@@ -50,6 +51,9 @@ export default function CaptureResult({ result, batch = false, downloading, onDo
         {webBotAuth.succeeded
           ? <p>Page was blocked for the standard browser; opened with verified bot identity (Web Bot Auth).</p>
           : <p>Page was blocked; a verified bot identity (Web Bot Auth) was also tried and did not get access: {webBotAuth.reason}</p>}
+      </div>}
+      {relaxedChecks.length > 0 && <div role="status" className="capture-notice">
+        <p>Captured with these checks turned off: {relaxedChecks.join(", ")}. This result is not fully verified.</p>
       </div>}
       <div className={hasMedia ? "capture-result-grid" : "capture-result-empty"}>
         {hasMedia && <div className={`capture-media-list ${screenshot && recording ? "has-two" : ""}`}>

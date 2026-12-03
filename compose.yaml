@@ -39,7 +39,7 @@ services:
     environment:
       # Override host-only values from .env for the container network.
       APP_HOST: 0.0.0.0
-      CORS_ORIGINS: ${APP_ORIGIN:-http://localhost:3000}
+      CORS_ORIGINS: ${APP_ORIGIN:-http://localhost:3000,http://127.0.0.1:3000}
       MINIO_ENDPOINT: minio:9000
       # Signed links are opened by the browser, so they must use a host-reachable address.
       MINIO_PUBLIC_ENDPOINT: ${MINIO_PUBLIC_ENDPOINT:-localhost:9000}
